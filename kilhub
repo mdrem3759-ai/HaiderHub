@@ -1,1 +1,975 @@
+do
+    if _G.KillHubRunning then
+        pcall(function()
+            if _G.KillHub and type(_G.KillHub.StopAll) == "function" then
+                local previous = _G.KillHub
+                local visuals = previous.WeaponSkins
+                if not visuals and debug and type(debug.getupvalue) == "function" then
+                    for index = 1, 64 do
+                        local ok, name, value = pcall(debug.getupvalue, previous.StopAll, index)
+                        if not ok or (name == nil and value == nil) then break end
+                        if value == nil and type(name) == "table" then value = name end
+                        if type(value) == "table" and type(value.weaponSkins) == "table" then
+                            visuals = value.weaponSkins
+                            break
+                        end
+                    end
+                end
+                if visuals and type(visuals.Set) == "function" then pcall(visuals.Set, "sword", "Off") end
+                previous.StopAll()
+                if type(stopDropBrainrot) == "function" then pcall(stopDropBrainrot) end
+            end
+        end)
+        local oldNames = {
+            KillHub = true,
+            KillHubMobilePanel = true,
+            InstaResetButton = true,
+            KillTPBatButton = true,
+            KillHubIntro = true
+        }
+        local roots = {game:GetService("CoreGui")}
+        local oldPlayer = game:GetService("Players").LocalPlayer
+        if oldPlayer then
+            local oldPG = oldPlayer:FindFirstChildOfClass("PlayerGui")
+            if oldPG then table.insert(roots, oldPG) end
+        end
+        for _, root in ipairs(roots) do
+            for _, obj in ipairs(root:GetChildren()) do
+                if oldNames[obj.Name] then
+                    pcall(function() obj:Destroy() end)
+                end
+            end
+        end
+    end
+    _G.KillHubSession = {}
+    _G.KillHubRunning = true
+end
 
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local TS = game:GetService("TweenService")
+local Lighting = game:GetService("Lighting")
+local HS = game:GetService("HttpService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local LP = Players.LocalPlayer
+local camera = workspace.CurrentCamera
+local ContentProvider = game:GetService("ContentProvider")
+
+
+local CONFIG_FILE = "KILLHUB_ONLY_Config_v3.json"
+local CONFIG_BACKUP = "KILLHUB_ONLY_Config_v3.bak"
+local KEYBINDS_FILE = "KILLHUB_ONLY_Keybinds_v3.json"
+local settingsReady = false
+local savingSettings = false
+local pendingSave = false
+local uiPreferences = {visible = true, tab = "Moment", scroll = {}}
+local refreshUIPreferences = nil
+local autoCarry = {enabled = false, mode = "On Pick Up", range = 15}
+WORD_ASSETS = {"rbxassetid://113190727640172", "rbxassetid://107742529653389", "rbxassetid://104424644249557"}
+WORD_NAMES = {"Mono", "Pink", "Christmas"}
+WORD_SIZES = {UDim2.fromOffset(332, 110), UDim2.fromOffset(332, 110), UDim2.fromOffset(390, 128)}
+WORD_POSITIONS = {UDim2.new(0.5, 0, 0, 5), UDim2.new(0.5, 0, 0, 5), UDim2.new(0.5, 0, 0, 5)}
+currentWordIndex = 1
+titleLogoRef = nil
+miniIconRef = nil
+wordSelectorBtnRef = nil
+
+local uiVisual = {
+    session = _G.KillHubSession,
+    backgrounds = {},
+    backgroundIndex = 1,
+    weaponSkins = {
+        sword = "Off", medusa = "Off", generation = 0,
+        options = {sword = {"Off", "Minecraft", "Default", "Abyss Blue", "Venom Green",
+            "Royal Gold", "Velvet Rose", "Crimson Night", "RGB", "Katana", "Scythe", "Ban Hammer"},
+            medusa = {"Off", "Bomb", "Skull", "Golden Eagle"}},
+    },
+    tweens = setmetatable({}, {__mode = "k"}),
+}
+
+-- Reversible 120 FPS mode, shared behavior with Bloom.
+do if type(_G.__KillPerformanceCleanup)=="function"then pcall(_G.__KillPerformanceCleanup)end _G.__KillPerformanceCleanup=nil uiVisual.performanceMode=false local state={enabled=false,connections={},effects=setmetatable({},{__mode="k"}),glows=setmetatable({},{__mode="k"}),lastFPS=nil,watched=setmetatable({},{__mode="k"}),}local function finiteNumber(value)return type(value)=="number"and value==value and math.abs(value)<math.huge end local function refreshStatus()if uiVisual.performanceVisual and(state.visualSetter~=uiVisual.performanceVisual or state.visualValue~=uiVisual.performanceMode)then state.visualSetter,state.visualValue=uiVisual.performanceVisual,uiVisual.performanceMode uiVisual.performanceVisual(uiVisual.performanceMode)end local label=state.label if label and label.Parent then label.Parent.Visible=uiVisual.performanceMode local fps=state.lastFPS and tostring(state.lastFPS)or"--"label.Text="FPS "..fps..(state.capApplied and"  |  Target 120"or"  |  Optimized")end end function uiVisual.decorInterval(default)return uiVisual.performanceMode and math.max(default,1/20)or default end function uiVisual.getPerformanceShadowBaseline()if state.enabled then return state.previousShadows end return nil end function uiVisual.updatePerformanceShadowBaseline(value)if state.enabled and type(value)=="boolean"then state.previousShadows=value end end function uiVisual.registerPerformanceGlow(object)if not object or state.glows[object]then return end state.glows[object]={enabled=object.Enabled}if state.enabled then object.Enabled=false end end local function reduceEffect(object)if not state.enabled or state.effects[object]then return end if not(object:IsA("BloomEffect")or object:IsA("BlurEffect")or object:IsA("DepthOfFieldEffect")or object:IsA("SunRaysEffect"))then return end local saved={enabled=object.Enabled}state.effects[object]=saved saved.connection=object:GetPropertyChangedSignal("Enabled"):Connect(function()if state.enabled and object.Enabled then saved.enabled=true object.Enabled=false end end)object.Enabled=false end local function watchEffects(container)if not container or state.watched[container]then return end state.watched[container]=true state.connections[#state.connections+1]=container.DescendantAdded:Connect(function(object)task.defer(function()if state.enabled then pcall(reduceEffect,object)end end)end)for _,object in ipairs(container:GetDescendants())do pcall(reduceEffect,object)end end local function restoreMode()state.enabled=false for _,connection in ipairs(state.connections)do pcall(function()connection:Disconnect()end)end state.connections={}state.watched=setmetatable({},{__mode="k"})for object,saved in pairs(state.effects)do if saved.connection then pcall(function()saved.connection:Disconnect()end)end pcall(function()if not antiLagEnabled and object.Parent and object.Enabled==false then object.Enabled=saved.enabled end end)end state.effects=setmetatable({},{__mode="k"})for object,saved in pairs(state.glows)do pcall(function()if object.Parent and object.Enabled==false then object.Enabled=saved.enabled end end)end if state.settings and state.qualityApplied then pcall(function()if state.settings.SavedQualityLevel==Enum.SavedQualitySetting.QualityLevel1 then state.settings.SavedQualityLevel=state.previousQuality end end)end if state.lighting and state.previousShadows~=nil and not antiLagEnabled then pcall(function()if state.lighting.GlobalShadows==false then state.lighting.GlobalShadows=state.previousShadows end end)end if state.capApplied and state.capSetter and state.capGetter then pcall(function()if state.capGetter()==120 then state.capSetter(state.previousCap)end end)end state.capApplied=false state.capSetter,state.capGetter,state.previousCap=nil,nil,nil state.settings,state.previousQuality,state.qualityApplied=nil,nil,nil state.lighting,state.previousShadows=nil,nil end function uiVisual.setPerformance120(enabled)enabled=enabled==true uiVisual.performanceMode=enabled if state.enabled==enabled then refreshStatus()return end if enabled then state.enabled=true if type(setfpscap)=="function"and type(getfpscap)=="function"then local ok,previous=pcall(getfpscap)if ok and finiteNumber(previous)and previous>=0 then local applied,result=pcall(setfpscap,120)if applied and result~=false then state.capSetter,state.capGetter,state.previousCap=setfpscap,getfpscap,previous state.capApplied=true end end end pcall(function()local settings=UserSettings():GetService("UserGameSettings")local previous=settings.SavedQualityLevel if previous==nil then return end settings.SavedQualityLevel=Enum.SavedQualitySetting.QualityLevel1 state.settings,state.previousQuality,state.qualityApplied=settings,previous,true end)pcall(function()local lighting=game:GetService("Lighting")state.previousShadows=lighting.GlobalShadows state.lighting=lighting lighting.GlobalShadows=false state.connections[#state.connections+1]=lighting:GetPropertyChangedSignal("GlobalShadows"):Connect(function()if state.enabled and lighting.GlobalShadows then lighting.GlobalShadows=false end end)watchEffects(lighting)end)pcall(function()watchEffects(workspace.CurrentCamera)end)state.connections[#state.connections+1]=workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()if state.enabled then pcall(function()watchEffects(workspace.CurrentCamera)end)end end)for object,saved in pairs(state.glows)do pcall(function()if object.Parent then saved.enabled=object.Enabled;object.Enabled=false end end)end else restoreMode()end state.lastFPS=nil refreshStatus()end function uiVisual.bindPerformanceCounter(label)if state.counter then state.counter:Disconnect()end if state.counterDestroy then state.counterDestroy:Disconnect()end state.label=label local frames,elapsed=0,0 state.counter=game:GetService("RunService").RenderStepped:Connect(function(dt)if not uiVisual.performanceMode then frames,elapsed=0,0;return end frames=frames+1 elapsed=elapsed+dt if elapsed>=0.5 then state.lastFPS=math.floor(frames/elapsed+0.5)frames,elapsed=0,0 refreshStatus()end end)state.counterDestroy=label.Destroying:Connect(function()if state.label==label then if state.counter then state.counter:Disconnect();state.counter=nil end state.label=nil end end)refreshStatus()end _G.__KillPerformanceCleanup=function()uiVisual.setPerformance120(false)if state.counter then state.counter:Disconnect();state.counter=nil end if state.counterDestroy then state.counterDestroy:Disconnect();state.counterDestroy=nil end state.label=nil end end 
+-- The intro has its own artwork; these themes only style the hub and its overlays.
+uiVisual.themes = {
+    Mono = {word = 1, stealBackground = "rbxassetid://90752015062506", restoreIcon = "rbxassetid://93649210179850", backgrounds = {
+        "rbxassetid://133773483847124", "rbxassetid://120579898678295", "rbxassetid://92380685375224",
+    }},
+    Pink = {word = 2, stealBackground = "rbxassetid://127398460555997", restoreIcon = "rbxassetid://121463412210601", backgrounds = {
+        "rbxassetid://79576376801959", "rbxassetid://81109996673816", "rbxassetid://124877493618720",
+    }},
+    Christmas = {word = 3, stealBackground = "rbxassetid://109379339552599", restoreIcon = "rbxassetid://90949110544884", backgrounds = {
+        "rbxassetid://70674862618401", "rbxassetid://107016058154660", "rbxassetid://126855632481822",
+    }},
+}
+uiVisual.themeName = "Mono"
+uiVisual.stealBarScale = 100
+uiVisual.themeBackgrounds = {Mono = 1, Pink = 1, Christmas = 1}
+uiVisual.palette = {}
+-- Keep live UI references until Destroying; weak Instance keys can disappear while the UI is still visible.
+uiVisual.colorBindings = {}
+uiVisual.colorTweens = setmetatable({}, {__mode = "k"})
+
+function uiVisual.colorTarget(object, property, role)
+    local bindings = uiVisual.colorBindings[object]
+    if not bindings then
+        bindings = {}
+        uiVisual.colorBindings[object] = bindings
+        local cleanupConnection
+        cleanupConnection = object.Destroying:Connect(function()
+            local tween = uiVisual.colorTweens[object]
+            if tween then tween:Cancel() end
+            uiVisual.colorBindings[object] = nil
+            uiVisual.colorTweens[object] = nil
+            uiVisual.tweens[object] = nil
+            if cleanupConnection then
+                cleanupConnection:Disconnect()
+                cleanupConnection = nil
+            end
+        end)
+    end
+    bindings[property] = role
+    return uiVisual.palette[role]
+end
+
+function uiVisual.bindColor(object, property, role)
+    object[property] = uiVisual.colorTarget(object, property, role)
+end
+
+function uiVisual.applyStealBarScale()
+    local value = tonumber(uiVisual.stealBarScale)
+    if not value or value ~= value or math.abs(value) == math.huge then value = 100 end
+    uiVisual.stealBarScale = math.clamp(value, 50, 180)
+    if pbScale then pbScale.Scale = uiVisual.stealBarScale / 100 end
+    if _G.stealBarScaleValueLabel then
+        _G.stealBarScaleValueLabel.Text = string.format("%.0f%%", uiVisual.stealBarScale)
+    end
+end
+
+function uiVisual.newTween(object, info, properties)
+    local tween = TS:Create(object, info, properties)
+    for property in pairs(properties) do
+        if uiVisual.colorBindings[object] and uiVisual.colorBindings[object][property] then
+            uiVisual.colorTweens[object] = tween
+            break
+        end
+    end
+    return tween
+end
+
+function uiVisual.refreshLogo()
+    if titleLogoRef and titleLogoRef.Parent then
+        titleLogoRef.Image = WORD_ASSETS[currentWordIndex]
+        titleLogoRef.Size = WORD_SIZES[currentWordIndex]
+        titleLogoRef.Position = WORD_POSITIONS[currentWordIndex]
+        titleLogoRef.ImageColor3 = Color3.new(1, 1, 1)
+    end
+end
+
+function uiVisual.setTheme(name, animate)
+    name = uiVisual.themes[name] and name or "Mono"
+    if name ~= uiVisual.themeName then
+        uiVisual.themeBackgrounds[uiVisual.themeName] = uiVisual.backgroundIndex
+    end
+    uiVisual.themeName = name
+    local theme = uiVisual.themes[name]
+    uiVisual.backgrounds = theme.backgrounds
+    uiVisual.backgroundIndex = math.clamp(uiVisual.themeBackgrounds[name] or 1, 1, #theme.backgrounds)
+    uiVisual.themeBackgrounds[name] = uiVisual.backgroundIndex
+    currentWordIndex = theme.word
+    local christmas, pink, P = name == "Christmas", name == "Pink", uiVisual.palette
+    if christmas then
+        -- Christmas: paleta exclusiva en blanco, dorado y negro.
+        P.BG = Color3.fromRGB(12, 22, 43)
+        P.BG2 = Color3.fromRGB(20, 47, 82)
+        P.ROW_BG = Color3.fromRGB(28, 67, 111)
+        P.ROW_HOVER = Color3.fromRGB(70, 157, 205)
+        P.ROW_BORDER = Color3.fromRGB(255, 255, 255)
+        P.WHITE = Color3.fromRGB(255, 255, 255)
+        P.GRAY = Color3.fromRGB(190, 216, 232)
+        P.ACCENT = Color3.fromRGB(247, 253, 255)
+        P.SILVER = Color3.fromRGB(185, 239, 255)
+        P.INP = Color3.fromRGB(17, 39, 70)
+        P.TOGGLE_BG = Color3.fromRGB(63, 129, 170)
+        P.KNOB = Color3.fromRGB(202, 244, 255)
+        P.DARK_TEXT = Color3.fromRGB(5, 17, 31)
+        P.PAGE_BG = Color3.fromRGB(9, 19, 38)
+    else
+        P.BG = pink and Color3.fromRGB(8, 6, 9) or Color3.fromRGB(5, 5, 7)
+        P.BG2 = pink and Color3.fromRGB(20, 14, 20) or Color3.fromRGB(14, 14, 18)
+        P.ROW_BG = pink and Color3.fromRGB(25, 18, 25) or Color3.fromRGB(18, 18, 22)
+        P.ROW_HOVER = pink and Color3.fromRGB(47, 17, 34) or Color3.fromRGB(29, 29, 35)
+        P.ROW_BORDER = pink and Color3.fromRGB(153, 38, 94) or Color3.fromRGB(73, 73, 83)
+        P.WHITE = pink and Color3.fromRGB(250, 232, 241) or Color3.fromRGB(244, 244, 248)
+        P.GRAY = pink and Color3.fromRGB(232, 112, 169) or Color3.fromRGB(174, 174, 187)
+        P.ACCENT = pink and Color3.fromRGB(255, 30, 142) or Color3.fromRGB(235, 235, 242)
+        P.SILVER = pink and Color3.fromRGB(239, 43, 137) or Color3.fromRGB(191, 191, 205)
+        P.INP = pink and Color3.fromRGB(32, 22, 31) or Color3.fromRGB(25, 25, 31)
+        P.TOGGLE_BG = pink and Color3.fromRGB(63, 20, 44) or Color3.fromRGB(38, 38, 46)
+        P.KNOB = pink and Color3.fromRGB(255, 55, 151) or Color3.fromRGB(165, 165, 181)
+        P.DARK_TEXT = pink and Color3.fromRGB(34, 17, 28) or Color3.fromRGB(17, 17, 23)
+        P.PAGE_BG = pink and Color3.fromRGB(14, 10, 15) or Color3.fromRGB(10, 10, 14)
+    end
+    P.TAB_ACTIVE, P.TAB_INACT, P.SECT_LBL, P.TRACK_ACTIVE = P.DARK_TEXT, P.GRAY, P.ACCENT, P.ACCENT
+    P.IMAGE_WHITE = Color3.new(1, 1, 1)
+    if christmas then
+        -- Botones flotantes Christmas: degradado azul/celeste y detalles blancos.
+        P.FLOAT_OFF = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, Color3.fromRGB(20, 48, 92)),
+            ColorSequenceKeypoint.new(0.5, Color3.fromRGB(8, 24, 54)),
+            ColorSequenceKeypoint.new(1, Color3.fromRGB(20, 48, 92)),
+        })
+        P.FLOAT_ON = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, Color3.fromRGB(190, 194, 201)),
+            ColorSequenceKeypoint.new(0.5, Color3.fromRGB(112, 117, 126)),
+            ColorSequenceKeypoint.new(1, Color3.fromRGB(190, 194, 201)),
+        })
+        P.FLOAT_OFF_TEXT = Color3.fromRGB(255, 255, 255)
+        P.FLOAT_ON_TEXT = Color3.fromRGB(5, 17, 31)
+        P.FLOAT_OFF_STROKE = Color3.fromRGB(232, 190, 72)
+        P.FLOAT_ON_STROKE = Color3.fromRGB(232, 190, 72)
+        P.MINI_BG = P.BG2
+        P.MINI_TEXT = Color3.fromRGB(190, 194, 201)
+        P.MINI_STROKE = Color3.fromRGB(232, 190, 72)
+    else
+        P.FLOAT_OFF = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, P.ROW_HOVER), ColorSequenceKeypoint.new(0.5, P.BG), ColorSequenceKeypoint.new(1, P.ROW_HOVER),
+        })
+        P.FLOAT_ON = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, P.SILVER), ColorSequenceKeypoint.new(0.5, P.ACCENT), ColorSequenceKeypoint.new(1, P.SILVER),
+        })
+        P.FLOAT_OFF_TEXT = P.ACCENT
+        P.FLOAT_ON_TEXT = P.DARK_TEXT
+        P.FLOAT_OFF_STROKE = P.ROW_BORDER
+        P.FLOAT_ON_STROKE = P.ACCENT
+        P.MINI_BG = pink and P.SILVER or Color3.fromRGB(0, 0, 0)
+        P.MINI_TEXT = P.WHITE
+        P.MINI_STROKE = pink and Color3.fromRGB(0, 0, 0) or Color3.fromRGB(145, 145, 155)
+    end
+    for object, bindings in pairs(uiVisual.colorBindings) do
+        if object.Parent then
+            local tween = uiVisual.colorTweens[object]
+            if tween then tween:Cancel(); uiVisual.colorTweens[object] = nil end
+            for property, role in pairs(bindings) do object[property] = P[role] end
+        end
+    end
+    uiVisual.refreshLogo()
+    if miniIconRef and miniIconRef.Parent then
+        miniIconRef.Image = theme.restoreIcon
+    end
+    if uiVisual.refreshThemeChoices then uiVisual.refreshThemeChoices() end
+    if uiVisual.refreshBackground then uiVisual.refreshBackground(animate == true) end
+    if uiVisual.refreshStealBarTheme then uiVisual.refreshStealBarTheme() end
+    if not theme.preloaded then
+        theme.preloaded = true
+        task.spawn(function()
+            local assets = {WORD_ASSETS[theme.word], theme.stealBackground, theme.restoreIcon}
+            for _, asset in ipairs(theme.backgrounds) do table.insert(assets, asset) end
+            pcall(function() ContentProvider:PreloadAsync(assets) end)
+        end)
+    end
+end
+
+function uiVisual.restoreTheme(data)
+    local name = uiVisual.themes[data.colorTheme] and data.colorTheme or "Mono"
+    local saved = type(data.themeBackgrounds) == "table" and data.themeBackgrounds or {}
+    for _, key in ipairs({"Mono", "Pink", "Christmas"}) do
+        local value = tonumber(saved[key])
+        if not value and key == name then value = tonumber(data.backgroundIndex) end
+        uiVisual.themeBackgrounds[key] = value and value == value and math.clamp(math.floor(value), 1, 3) or 1
+    end
+    uiVisual.themeName = name
+    uiVisual.setTheme(name, false)
+end
+uiVisual.setTheme("Mono", false)
+
+function uiVisual.tween(object, properties, duration)
+    if not object or not object.Parent then return end
+    local old = uiVisual.tweens[object]
+    if old then old:Cancel() end
+    local tween = uiVisual.newTween(object, TweenInfo.new(duration or 0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), properties)
+    uiVisual.tweens[object] = tween
+    tween:Play()
+    return tween
+end
+
+function uiVisual.decorate(root)
+    local function attach(button)
+        if not button:IsA("GuiButton") or button:GetAttribute("NoPressAnimation") or button:FindFirstChild("PressScale") then return end
+        local scale = Instance.new("UIScale", button)
+        scale.Name = "PressScale"
+        local pressed = false
+        button.InputBegan:Connect(function(input)
+            if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
+            if pressed then return end
+            pressed = true
+            uiVisual.tween(scale, {Scale = 0.96}, 0.10)
+            local release
+            release = input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End or input.UserInputState == Enum.UserInputState.Cancel then
+                    release:Disconnect()
+                    pressed = false
+                    uiVisual.tween(scale, {Scale = 1}, 0.16)
+                end
+            end)
+        end)
+        button.Activated:Connect(function()
+            if pressed then return end
+            uiVisual.tween(scale, {Scale = 0.96}, 0.08)
+            task.delay(0.08, function() uiVisual.tween(scale, {Scale = 1}, 0.16) end)
+        end)
+    end
+    for _, child in ipairs(root:GetDescendants()) do attach(child) end
+    root.DescendantAdded:Connect(attach)
+end
+
+local _wf = nil
+local _rf = nil
+local _if = nil
+
+local function _resolveFS()
+    if not _wf then _wf = writefile or (syn and syn.writefile) or (getgenv and getgenv().writefile) end
+    if not _rf then _rf = readfile or (syn and syn.readfile) or (getgenv and getgenv().readfile) end
+    if not _if then _if = isfile or (syn and syn.isfile) or (getgenv and getgenv().isfile) end
+end
+
+local function _ace_writefile(path, data)
+    _resolveFS()
+    if type(_wf) ~= "function" then return false end
+    local ok, result = pcall(_wf, path, data)
+    return ok and result ~= false
+end
+local function _ace_readfile(path)
+    _resolveFS()
+    if type(_rf) == "function" then
+        local ok, r = pcall(_rf, path)
+        if ok then return r end
+    end
+    return nil
+end
+local function _ace_isfile(path)
+    _resolveFS()
+    if type(_if) == "function" then
+        local ok, r = pcall(_if, path)
+        if ok then return r end
+    end
+    local r = _ace_readfile(path)
+    return r ~= nil and r ~= ""
+end
+local function canSaveConfig()
+    _resolveFS()
+    return type(_wf) == "function" and type(_rf) == "function"
+end
+
+
+uiVisual.introSpec = {
+    image = "rbxassetid://123859377923203",
+    imageFallback = "rbxthumb://type=Asset&id=123859377923203&w=420&h=420",
+    musicUrl = "https://file.garden/algLafWA1jk8WMfK/Like%20That_spotdown.org.mp3",
+    musicFile = "KillLike2.mp3",
+    startTime = 17,
+    endTime = 24,
+    cuts = {17.200, 18.497, 19.983, 21.460, 22.567, 23.495},
+    beats = {17.200, 17.748, 18.058, 18.497, 19.045, 19.424,
+        19.983, 20.532, 20.901, 21.180, 21.460, 22.019,
+        22.298, 22.567, 22.937, 23.216, 23.495, 23.874},
+}
+
+local function runIntro()
+    if uiVisual.intro and uiVisual.intro.Stop then uiVisual.intro.Stop() end
+    local spec, P = uiVisual.introSpec, uiVisual.palette
+    local controller = {running = true}
+    uiVisual.intro = controller
+    _G.KillHub.Intro = controller
+    local finished, audioReady, imageReady = false, false, false
+    local sound, candidate, renderConnection, destroyConnection, skipConnection
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "KillHubIntro"
+    screenGui.ResetOnSpawn, screenGui.IgnoreGuiInset = false, true
+    screenGui.DisplayOrder = 9999
+    screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    screenGui.Enabled = true
+    pcall(function() if syn and syn.protect_gui then syn.protect_gui(screenGui) end end)
+    if not pcall(function() screenGui.Parent = game:GetService("CoreGui") end) then
+        screenGui.Parent = LP:FindFirstChild("PlayerGui") or LP:WaitForChild("PlayerGui")
+    end
+
+    local function finish(destroyGui)
+        if finished then return end
+        finished, controller.running = true, false
+        if renderConnection then renderConnection:Disconnect(); renderConnection = nil end
+        if skipConnection then skipConnection:Disconnect(); skipConnection = nil end
+        if destroyConnection then destroyConnection:Disconnect(); destroyConnection = nil end
+        if sound then pcall(function() sound:Stop(); sound:Destroy() end); sound = nil end
+        if candidate then pcall(function() candidate:Destroy() end); candidate = nil end
+        if destroyGui ~= false and screenGui.Parent then screenGui:Destroy() end
+    end
+    controller.Stop = function() finish(true) end
+    destroyConnection = screenGui.Destroying:Connect(function() finish(false) end)
+
+    local backdrop = Instance.new("Frame", screenGui)
+    backdrop.Name = "Backdrop"
+    backdrop.Size = UDim2.fromScale(1, 1)
+    backdrop.BackgroundColor3 = Color3.new(0, 0, 0)
+    backdrop.BackgroundTransparency = 0.25
+    backdrop.BorderSizePixel, backdrop.ZIndex = 0, 1
+
+    local stage = Instance.new("Frame", screenGui)
+    stage.Name = "EditStage"
+    stage.AnchorPoint, stage.Position = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5)
+    stage.Size = UDim2.fromOffset(1000, 560)
+    stage.BackgroundTransparency, stage.ZIndex = 1, 2
+    local stageScale = Instance.new("UIScale", stage)
+    local function fitStage()
+        local camera = workspace.CurrentCamera
+        local viewport = camera and camera.ViewportSize or screenGui.AbsoluteSize
+        stageScale.Scale = math.min(math.max(1, viewport.X - 28) / 1000, math.max(1, viewport.Y - 28) / 560)
+    end
+    fitStage()
+
+    local backWord = Instance.new("TextLabel", stage)
+    backWord.Name = "BackdropWord"
+    backWord.AnchorPoint = Vector2.new(0.5, 0.5)
+    backWord.Position = UDim2.fromOffset(500, 167)
+    backWord.Size = UDim2.fromOffset(1000, 290)
+    backWord.BackgroundTransparency, backWord.TextTransparency = 1, 1
+    backWord.Text, backWord.TextSize, backWord.Font = "KILL", 258, Enum.Font.GothamBlack
+    backWord.TextScaled, backWord.TextWrapped = false, false
+    backWord.TextColor3, backWord.Rotation, backWord.ZIndex = P.WHITE, -5, 2
+
+    local backTail = Instance.new("TextLabel", stage)
+    backTail.Name = "BackdropTail"
+    backTail.AnchorPoint = Vector2.new(0.5, 0.5)
+    backTail.Position = UDim2.fromOffset(500, 398)
+    backTail.Size = UDim2.fromOffset(1000, 290)
+    backTail.BackgroundTransparency, backTail.TextTransparency = 1, 1
+    backTail.Text, backTail.TextSize, backTail.Font = "HUB", 258, Enum.Font.GothamBlack
+    backTail.TextScaled, backTail.TextWrapped = false, false
+    backTail.TextColor3, backTail.Rotation, backTail.ZIndex = P.ACCENT, -5, 2
+
+    local corners = {}
+    for _, point in ipairs({{60, 112, 1, 1}, {940, 112, -1, 1},
+        {60, 448, 1, -1}, {940, 448, -1, -1}}) do
+        for axis = 1, 2 do
+            local line = Instance.new("Frame", stage)
+            line.Name = "FrameCorner"
+            line.AnchorPoint = Vector2.new(point[3] < 0 and 1 or 0, point[4] < 0 and 1 or 0)
+            line.Position = UDim2.fromOffset(point[1], point[2])
+            line.Size = UDim2.fromOffset(axis == 1 and 28 or 1, axis == 1 and 1 or 16)
+            line.BackgroundColor3, line.BackgroundTransparency = P.SILVER, 1
+            line.BorderSizePixel, line.ZIndex = 0, 3
+            corners[#corners + 1] = line
+        end
+    end
+
+    local echo = Instance.new("ImageLabel", stage)
+    echo.Name = "LogoEcho"
+    echo.AnchorPoint = Vector2.new(0.5, 0.5)
+    echo.Position = UDim2.fromOffset(500, 280)
+    echo.Size = UDim2.fromOffset(880, 330)
+    echo.BackgroundTransparency, echo.ImageTransparency = 1, 1
+    echo.Image, echo.ImageColor3 = spec.image, P.ACCENT
+    echo.ScaleType, echo.ZIndex = Enum.ScaleType.Fit, 4
+    local echoScale = Instance.new("UIScale", echo)
+
+    local brandTag = Instance.new("TextLabel", stage)
+    brandTag.Name = "BrandTag"
+    brandTag.AnchorPoint = Vector2.new(0.5, 0.5)
+    brandTag.Position = UDim2.fromOffset(500, 76)
+    brandTag.Size = UDim2.fromOffset(500, 24)
+    brandTag.BackgroundTransparency, brandTag.TextTransparency = 1, 1
+    brandTag.Text, brandTag.TextSize = "K I L L H U B", 11
+    brandTag.Font, brandTag.TextColor3 = Enum.Font.GothamMedium, P.SILVER
+    brandTag.ZIndex = 5
+
+    local logoReveal = Instance.new("Frame", stage)
+    logoReveal.Name = "LogoReveal"
+    logoReveal.AnchorPoint = Vector2.new(0.5, 0.5)
+    logoReveal.Position = UDim2.fromOffset(500, 280)
+    logoReveal.Size = UDim2.fromOffset(0, 410)
+    logoReveal.BackgroundTransparency, logoReveal.ClipsDescendants, logoReveal.ZIndex = 1, true, 6
+
+    local logo = Instance.new("ImageLabel", logoReveal)
+    logo.Name = "KillHubWords"
+    logo.AnchorPoint = Vector2.new(0.5, 0.5)
+    logo.Position = UDim2.fromScale(0.5, 0.5)
+    logo.Size = UDim2.fromOffset(880, 330)
+    logo.BackgroundTransparency, logo.ImageTransparency = 1, 1
+    logo.Image, logo.ImageColor3 = spec.image, Color3.new(1, 1, 1)
+    logo.ScaleType, logo.ZIndex = Enum.ScaleType.Fit, 6
+    local logoScale = Instance.new("UIScale", logo)
+
+    local shine = Instance.new("ImageLabel", logo)
+    shine.Name = "MetallicShine"
+    shine.Size = UDim2.fromScale(1, 1)
+    shine.BackgroundTransparency, shine.ImageTransparency = 1, 1
+    shine.Image, shine.ImageColor3 = spec.image, Color3.new(1, 1, 1)
+    shine.ScaleType, shine.ZIndex = Enum.ScaleType.Fit, 7
+    local shineMask = Instance.new("UIGradient", shine)
+    shineMask.Rotation = -12
+    shineMask.Transparency = NumberSequence.new({
+        NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(0.39, 1),
+        NumberSequenceKeypoint.new(0.49, 0.1), NumberSequenceKeypoint.new(0.51, 0.1),
+        NumberSequenceKeypoint.new(0.61, 1), NumberSequenceKeypoint.new(1, 1),
+    })
+
+    local fallbackTitle = Instance.new("TextLabel", logoReveal)
+    fallbackTitle.Name = "LogoLoadingFallback"
+    fallbackTitle.Size = UDim2.fromScale(1, 1)
+    fallbackTitle.BackgroundTransparency, fallbackTitle.TextTransparency = 1, 1
+    fallbackTitle.Text, fallbackTitle.Font, fallbackTitle.TextSize = "KillHub", Enum.Font.GothamBlack, 92
+    fallbackTitle.TextScaled, fallbackTitle.TextWrapped = false, false
+    fallbackTitle.TextColor3, fallbackTitle.ZIndex = P.WHITE, 8
+
+    local divider = Instance.new("Frame", stage)
+    divider.Name = "SignatureLine"
+    divider.AnchorPoint = Vector2.new(0.5, 0.5)
+    divider.Position = UDim2.fromOffset(500, 280)
+    divider.Size = UDim2.fromOffset(1, 0)
+    divider.BackgroundColor3, divider.BorderSizePixel, divider.ZIndex = P.ACCENT, 0, 8
+
+    local skipHint = Instance.new("TextLabel", screenGui)
+    skipHint.Name = "SkipHint"
+    skipHint.AnchorPoint = Vector2.new(0.5, 0.5)
+    skipHint.Position = UDim2.new(0.5, 0, 1, -28)
+    skipHint.Size = UDim2.new(1, -32, 0, 20)
+    skipHint.BackgroundTransparency, skipHint.TextTransparency = 1, 0.3
+    skipHint.Text, skipHint.Font, skipHint.TextSize = "Double click for skip", Enum.Font.GothamMedium, 12
+    skipHint.TextScaled, skipHint.TextWrapped = false, false
+    skipHint.TextColor3, skipHint.ZIndex = P.GRAY, 14
+
+    local subtitle = Instance.new("TextLabel", stage)
+    subtitle.Name = "Subtitle"
+    subtitle.AnchorPoint = Vector2.new(0.5, 0.5)
+    subtitle.Position = UDim2.fromOffset(500, 498)
+    subtitle.Size = UDim2.fromOffset(350, 22)
+    subtitle.BackgroundTransparency, subtitle.TextTransparency = 1, 1
+    subtitle.Text, subtitle.Font = "discord.gg/killhub", Enum.Font.GothamMedium
+    subtitle.TextColor3, subtitle.TextSize, subtitle.ZIndex = P.SILVER, 16, 5
+
+    local progressTrack = Instance.new("Frame", stage)
+    progressTrack.Name = "IntroProgressTrack"
+    progressTrack.AnchorPoint = Vector2.new(0.5, 0.5)
+    progressTrack.Position = UDim2.fromOffset(500, 473)
+    progressTrack.Size = UDim2.fromOffset(160, 1)
+    progressTrack.BackgroundColor3, progressTrack.BackgroundTransparency = P.GRAY, 0.86
+    progressTrack.BorderSizePixel, progressTrack.ZIndex = 0, 4
+    local progress = Instance.new("Frame", progressTrack)
+    progress.Size = UDim2.fromScale(0, 1)
+    progress.BackgroundColor3, progress.BorderSizePixel, progress.ZIndex = P.ACCENT, 0, 5
+
+    local skip = Instance.new("TextButton", screenGui)
+    skip.Name = "SkipIntro"
+    skip.Size = UDim2.fromScale(1, 1)
+    skip.BackgroundTransparency, skip.Text, skip.ZIndex = 1, "", 20
+    skip.AutoButtonColor = false
+    local lastTap
+    skipConnection = skip.Activated:Connect(function()
+        local now = os.clock()
+        if lastTap and now - lastTap <= 0.40 then finish(true) else lastTap = now end
+    end)
+
+    local function setIntroImage(source)
+        logo.Image, echo.Image, shine.Image = source, source, source
+    end
+    -- A slow or unavailable image must not leave the intro empty.
+    task.spawn(function()
+        pcall(function() ContentProvider:PreloadAsync({logo, echo, shine}) end)
+        if not finished and not logo.IsLoaded then
+            setIntroImage(spec.imageFallback)
+            pcall(function() ContentProvider:PreloadAsync({logo, echo, shine}) end)
+        end
+        imageReady = true
+    end)
+    local function validMusic(bytes)
+        if type(bytes) ~= "string" or #bytes < 4096 then return false end
+        if bytes:sub(1, 3) == "ID3" then return true end
+        local first, second = bytes:byte(1, 2)
+        return first == 255 and second ~= nil and second >= 224
+    end
+    task.spawn(function()
+        local ok, loadError = pcall(function()
+            local environment = getgenv and getgenv() or {}
+            local customAsset = getcustomasset or getsynasset or environment.getcustomasset or environment.getsynasset
+            if type(customAsset) ~= "function" then
+                controller.audioError = "Custom audio files are unavailable"
+                return
+            end
+            local bytes = _ace_readfile(spec.musicFile)
+            if not validMusic(bytes) then
+                local http = request or http_request or (syn and syn.request) or environment.request
+                if type(http) == "function" then
+                    local fetched, response = pcall(http, {Url = spec.musicUrl, Method = "GET",
+                        Headers = {["User-Agent"] = "Mozilla/5.0", Referer = "https://file.garden/"}})
+                    bytes = fetched and response and tonumber(response.StatusCode) == 200 and response.Body or nil
+                end
+                if not validMusic(bytes) then
+                    local fetched, response = pcall(function() return game:HttpGet(spec.musicUrl) end)
+                    bytes = fetched and response or nil
+                end
+                if not validMusic(bytes) or not _ace_writefile(spec.musicFile, bytes) then
+                    controller.audioError = "The music file could not be downloaded"
+                    return
+                end
+            end
+            if finished then return end
+            candidate = Instance.new("Sound")
+            candidate.Name = "KillHubIntroMusic"
+            candidate.SoundId = customAsset(spec.musicFile)
+            candidate.Volume, candidate.Looped = 0.9, false
+            candidate.Parent = game:GetService("SoundService")
+            pcall(function() ContentProvider:PreloadAsync({candidate}) end)
+            local readyUntil = os.clock() + 3
+            while not finished and candidate and not candidate.IsLoaded and os.clock() < readyUntil do task.wait(0.05) end
+            if finished then
+                if candidate then candidate:Destroy(); candidate = nil end
+                return
+            end
+            if candidate and candidate.IsLoaded then
+                sound, candidate = candidate, nil
+            elseif candidate then
+                controller.audioError = "The music file could not be loaded"
+                candidate:Destroy(); candidate = nil
+            end
+        end)
+        if not ok then
+            controller.audioError = tostring(loadError)
+            if candidate then pcall(function() candidate:Destroy() end); candidate = nil end
+        end
+        audioReady = true
+    end)
+    local loadingStart = os.clock()
+    while not finished and not (audioReady and imageReady) and os.clock() - loadingStart < 2 do task.wait(0.05) end
+    if finished then return end
+    screenGui.Enabled = true
+    local wallStart, cutIndex, beatIndex = os.clock(), 1, 1
+    local musicStarted, musicRetried = false, false
+    local lastAudioPosition, lastAudioAdvance, lastVisualPosition = spec.startTime, wallStart, spec.startTime
+    local maxRun = spec.endTime - spec.startTime + 1
+    local function smooth(value)
+        local t = math.clamp(value, 0, 1)
+        return t * t * (3 - 2 * t)
+    end
+    local function render()
+        if finished then return end
+        if not screenGui.Parent then finish(false); return end
+        local now = os.clock()
+        local clockPosition = spec.startTime + math.max(0, now - wallStart)
+        if clockPosition >= spec.endTime - 0.001 or now - wallStart > maxRun then finish(true); return end
+        if sound and not musicStarted then
+            local started = pcall(function()
+                sound.TimePosition = clockPosition
+                sound:Play()
+                sound.TimePosition = clockPosition
+            end)
+            if started then
+                musicStarted = true
+                lastAudioPosition, lastAudioAdvance = clockPosition, now
+            else
+                controller.audioError = "The music could not start"
+                pcall(function() sound:Destroy() end); sound = nil
+            end
+        end
+        local position = clockPosition
+        if sound and musicStarted then
+            local audioPosition = sound.TimePosition
+            if type(audioPosition) == "number" and audioPosition == audioPosition then
+                if audioPosition > lastAudioPosition + 0.001 then
+                    lastAudioPosition, lastAudioAdvance = audioPosition, now
+                end
+                if math.abs(audioPosition - clockPosition) < 0.18 and now - lastAudioAdvance < 0.25 then
+                    position = audioPosition
+                end
+            end
+            if not musicRetried and now - lastAudioAdvance > 0.8 then
+                musicRetried = true
+                pcall(function()
+                    sound:Stop()
+                    sound.TimePosition = clockPosition
+                    sound:Play()
+                    sound.TimePosition = clockPosition
+                end)
+                lastAudioPosition, lastAudioAdvance = clockPosition, now
+            end
+        end
+        position = math.max(lastVisualPosition, position)
+        lastVisualPosition = position
+        if not logo.IsLoaded and now - wallStart > 0.8 and logo.Image ~= spec.imageFallback then
+            setIntroImage(spec.imageFallback)
+            task.spawn(function() pcall(function() ContentProvider:PreloadAsync({logo, echo, shine}) end) end)
+        end
+        fitStage()
+        local elapsed = math.max(0, position - spec.startTime)
+        local duration = spec.endTime - spec.startTime
+        while spec.cuts[cutIndex + 1] and position >= spec.cuts[cutIndex + 1] do cutIndex += 1 end
+        while spec.beats[beatIndex + 1] and position >= spec.beats[beatIndex + 1] do beatIndex += 1 end
+        local cutAge = math.max(0, position - spec.cuts[cutIndex])
+        local snap = position >= spec.cuts[cutIndex] and math.exp(-cutAge * 14) or 0
+        local beat = position >= spec.beats[beatIndex] and math.exp(-(position - spec.beats[beatIndex]) * 18) or 0
+        local reveal = smooth(elapsed / 0.28)
+        local exit = smooth((spec.endTime - position) / 0.24)
+        local presence = reveal * exit
+        local entry = math.exp(-elapsed * 12)
+        local closing = smooth((elapsed - (duration - 0.24)) / 0.24)
+        local drift = math.sin(elapsed * 0.75) * 2
+        logoReveal.Size = UDim2.fromOffset(1000 * reveal, 410)
+        logoScale.Scale = 0.99 + entry * 0.12 + snap * 0.028 + beat * 0.006 + closing * 0.065
+        logo.Position = UDim2.new(0.5, drift - snap * 2, 0.5, 0)
+        logo.ImageTransparency = 1 - exit * smooth(elapsed / 0.10)
+        fallbackTitle.Visible = not logo.IsLoaded
+        fallbackTitle.TextTransparency = logo.ImageTransparency
+        echoScale.Scale = logoScale.Scale * 1.012
+        echo.Position = UDim2.fromOffset(500 + drift + snap * 7, 280)
+        echo.ImageTransparency = 1 - presence * snap * 0.18
+        backWord.TextTransparency = 1 - presence * (0.045 + snap * 0.035)
+        backTail.TextTransparency = 1 - presence * (0.040 + snap * 0.030)
+        backWord.Position = UDim2.fromOffset(500 - snap * 12, 167 - elapsed * 0.8)
+        backTail.Position = UDim2.fromOffset(500 + snap * 12, 398 + elapsed * 0.8)
+        for _, corner in ipairs(corners) do corner.BackgroundTransparency = 1 - presence * (0.18 + snap * 0.15) end
+        brandTag.TextTransparency = 1 - presence * 0.72
+        local sweep = (elapsed - 0.16) % 2.1
+        shineMask.Offset = Vector2.new(-1.35 + math.min(sweep / 0.52, 1) * 2.70, 0)
+        shine.ImageTransparency = 1 - presence * 0.75
+        divider.Size = UDim2.fromOffset(1, 290 * smooth(elapsed / 0.10))
+        divider.BackgroundTransparency = 1 - (1 - smooth(elapsed / 0.26)) * reveal * 0.75
+        skipHint.TextTransparency = 1 - exit * 0.70
+        subtitle.TextTransparency = 1 - presence * 0.85
+        progress.Size = UDim2.fromScale(elapsed / duration, 1)
+        progress.BackgroundTransparency = 1 - presence * 0.65
+        progressTrack.BackgroundTransparency = 1 - presence * 0.14
+        if sound then sound.Volume = 0.9 * exit end
+    end
+    renderConnection = RunService.RenderStepped:Connect(function()
+        local ok, renderError = pcall(render)
+        if not ok then
+            controller.error = tostring(renderError)
+            if type(warn) == "function" then warn("[KillHub] Intro: " .. controller.error) end
+            finish(true)
+        end
+    end)
+    render()
+    -- Block GUI creation, including all floating controls, until the intro ends or is skipped.
+    while not finished do
+        if not screenGui.Parent or os.clock() - wallStart > maxRun then finish(true); break end
+        task.wait()
+    end
+end
+
+
+_G.KillHub = _G.KillHub or {}
+_G.KillHub.Connections = {
+    aimbot = nil,
+    autoLeft = nil,
+    autoRight = nil,
+    bodyLock = nil,
+    dropBrainrot = nil,
+    antiRagdoll = nil,
+    infJump = nil,
+    autoTPDown = nil,
+    enemySpeed = nil,
+    movement = nil,
+    stepped = nil,
+    stretch = nil,
+    stretchFov = nil,
+    antiLagDesc = nil,
+    esp = nil,
+    batCounter = nil,
+    medusa = {},
+    steal = nil,
+    progress = nil,
+    speedRender = nil,
+    speedPost = nil,
+    headless = nil,
+}
+_G.KillHub.Active = {
+    autoBat = false,
+    autoLeft = false,
+    autoRight = false,
+    bodyLock = false,
+    antiRagdoll = false,
+    antiDie = false,
+    jump = false,
+    medusa = false,
+    batCounter = false,
+    autoTPDown = false,
+    antiLag = false,
+    stretch = false,
+    esp = false,
+    steal = false,
+}
+_G.KillHub.SafeModeLocked = false
+
+_G.KillHub.OriginalOutfit = {shirt = nil, pants = nil}
+_G.KillHub.OriginalAccessories = {}
+
+
+YOUT_BATV2_ENABLED = false
+pcall(function()
+    if YOUT_BATV2_CONN then YOUT_BATV2_CONN:Disconnect() end
+end)
+YOUT_BATV2_CONN = nil
+YOUT_BATV2_COOLDOWN = false
+local _YOUT_BATV2_STATE = _G.__YoutBatV2PersistentState
+if type(_YOUT_BATV2_STATE) ~= "table" then
+    _YOUT_BATV2_STATE = {
+        enabled = false, conn = nil, safetyConn = nil, respawnConn = nil,
+        cooldown = false, generation = 0, equipped = false, target = nil,
+        intendedVelocity = Vector3.zero, angularVelocity = nil, attachment = nil,
+    }
+    _G.__YoutBatV2PersistentState = _YOUT_BATV2_STATE
+else
+    pcall(function()
+        if _YOUT_BATV2_STATE.conn then _YOUT_BATV2_STATE.conn:Disconnect() end
+        if _YOUT_BATV2_STATE.safetyConn then _YOUT_BATV2_STATE.safetyConn:Disconnect() end
+        if _YOUT_BATV2_STATE.respawnConn then _YOUT_BATV2_STATE.respawnConn:Disconnect() end
+        if _YOUT_BATV2_STATE.bodyLockConn then _YOUT_BATV2_STATE.bodyLockConn:Disconnect() end
+        if _YOUT_BATV2_STATE.angularVelocity and _YOUT_BATV2_STATE.angularVelocity.Parent then
+            _YOUT_BATV2_STATE.angularVelocity:Destroy()
+        end
+        if _YOUT_BATV2_STATE.attachment and _YOUT_BATV2_STATE.attachment.Parent then
+            _YOUT_BATV2_STATE.attachment:Destroy()
+        end
+    end)
+    _YOUT_BATV2_STATE.enabled = false
+    _YOUT_BATV2_STATE.conn = nil
+    _YOUT_BATV2_STATE.safetyConn = nil
+    _YOUT_BATV2_STATE.respawnConn = nil
+    _YOUT_BATV2_STATE.bodyLockConn = nil
+    _YOUT_BATV2_STATE.cooldown = false
+    _YOUT_BATV2_STATE.equipped = false
+    _YOUT_BATV2_STATE.target = nil
+    _YOUT_BATV2_STATE.intendedVelocity = Vector3.zero
+    _YOUT_BATV2_STATE.angularVelocity = nil
+    _YOUT_BATV2_STATE.attachment = nil
+    _YOUT_BATV2_STATE.generation = (_YOUT_BATV2_STATE.generation or 0) + 1
+end
+
+function uiVisual.getYoutMovementFlags()
+    return speedMode == true, laggerToggled == true, tonumber(laggerLevel) or 1,
+        autoBatEnabled == true, batV2Enabled == true, autoLeftEnabled == true,
+        autoRightEnabled == true, tpBatEnabled == true
+end
+
+function uiVisual.getMovementSpeeds()
+    return NS, CS, LAGGER_SPEED_1, LAGGER_SPEED_2
+end
+
+function uiVisual.isBatV2MovementActive() return batV2Enabled == true end
+
+local CarrySystem
+local lastMoveDir = Vector3.zero
+local MOVE_KEYS
+do
+    local previous = _G.__BlessMVPSpeedEngine
+    if previous and previous.conn then pcall(function() previous.conn:Disconnect() end) end
+    local oldHook = _G.__BlessMVPVelocityHook
+    if oldHook then oldHook.roots = setmetatable({}, {__mode = "k"}) end
+    local previousState = _G.__BlessShiSpeedState
+    if previousState then
+        previousState.enabled = false
+        previousState.root = nil
+        previousState.velChecked = setmetatable({}, {__mode = "k"})
+    end
+    _G.__BlessMVPSpeedEngine = nil
+    local LAGGER_SPEED, LAGGER_CARRY_SPEED
+local speedMode, laggerToggled, laggerCarryToggled
+local autoBatEnabled, autoLeftEnabled, autoRightEnabled, batDesyncTpEnabled
+local carrySpeedActive, laggerModeEnabled, laggerCarryActive = false, false, false
+local _V3new, _V3zero = Vector3.new, Vector3.zero
+if type(_G.__YoutStopSpeedEngine) == "function" then pcall(_G.__YoutStopSpeedEngine) end
+MOVE_KEYS = {
+    [Enum.KeyCode.W] = true, [Enum.KeyCode.A] = true,
+    [Enum.KeyCode.S] = true, [Enum.KeyCode.D] = true,
+    [Enum.KeyCode.Up] = true, [Enum.KeyCode.Left] = true,
+    [Enum.KeyCode.Down] = true, [Enum.KeyCode.Right] = true,
+}
+
+function getActiveMoveSpeed()
+    if laggerCarryToggled then return LAGGER_CARRY_SPEED
+    elseif laggerToggled then return LAGGER_SPEED
+    elseif speedMode then return CS
+    else return NS end
+end
+
+function getSpeedModeName()
+    if laggerToggled or laggerCarryToggled then return "LAGGER"
+    elseif speedMode then return "CARRY"
+    else return "NORMAL" end
+end
+
+-- Yout: velocidad utilizada por las rutas de movimiento automatico.
+function getAutoPathSpeed()
+    if laggerCarryToggled or laggerToggled then return LAGGER_SPEED end
+    return NS
+end
+
+
+local _s2VelState = _G.__YoutSpeedHookState
+if type(_s2VelState) ~= "table" then
+    _s2VelState = {
+        hooked = false,
+        velChecked = setmetatable({}, { __mode = "k" }),
+        root = nil,
+        v = _V3zero,
+    }
+    _G.__YoutSpeedHookState = _s2VelState
+end
+local _velChecked = _s2VelState.velChecked
+local _hookedVelParts = {}
+
+local _hookVelSupported = nil
+local function _hookVelHRP(hrp)
+    if not hrp then return end
+    _s2VelState.root = hrp
+    _velChecked[hrp] = true
+    if _s2VelState.hooked then return end
+    if type(getrawmetatable) ~= "function" or type(setreadonly) ~= "function"
+       or type(newcclosure) ~= "function" or type(checkcaller) ~= "function" then
+        return
+    end
+    local ok = pcall(function()
+        local mt = getrawmetatable(game)
+        if not mt then return end
+        setreadonly(mt, false)
+        local originalIndex = rawget(mt, "__index")
+        local originalNewIndex = rawget(mt, "__newindex")
+        local function isOurRoot(t, k)
+            local tk = tostring(k)
+            if tk ~= "AssemblyLinearVelocity" and tk ~= "Velocity" then return false end
+            if typeof(t) ~= "Instance" or not t:IsA("BasePart") then return false end
+            local tn = t.Name
+            if tn ~= "HumanoidRootPart" and tn ~= "Torso" and tn ~= "UpperTorso" then return false end
+            local char = LP.Character
+            return char ~= nil and t:IsDescendantOf(char)
+        end
+        if type(originalIndex) == "function" or type(originalIndex) == "table" then
+            local replacementIndex = newcclosure(function(self, key)
+                if not checkcaller() then
+                    local good, mine = pcall(isOurRoot, self, key)
+                    if good and mine then return _s2VelState.v end
+                end
+                if type(originalIndex) == "function" then
+                    return originalIndex(self, key)
+                else
+                    return originalIndex[key]
+                end
+            end)
+            mt.__index = replacementIndex
+        end
+        if type(originalNewIndex) == "function" then
+            local replacementNewIndex = newcclosure(function(self, key, value)
+                if not checkcaller() then
+                    local good, mine = pcall(isOurRoot, self, key)
+                    if good and mine then
+                        _s2VelState.v = value
+                        return
+                    end
+                end
+                return originalNewIndex(self, key, value)
+            end)
+            mt.__newindex = replacementNewIndex
+        end
+        setreadonly(mt, true)
+        _s2VelState.hooked = true
+    end)
+    if not ok then _s2VelState.hooked = fals
