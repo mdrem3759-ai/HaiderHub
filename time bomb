@@ -11,7 +11,7 @@ local STATE = {
 	ChaseBombEnabled = false,
 	IpadViewEnabled = false,
 	IpadFOV = 95,
-	SpinSpeed = 24, -- دوران قوي ومستمر حول محور Y بدون اهتزاز
+	SpinSpeed = 24,
 	DefaultFOV = 70
 }
 
@@ -169,60 +169,63 @@ local function buildUI()
 		gui.Parent = player:WaitForChild("PlayerGui")
 	end
 
+	local panelWidth = 295
+	local panelHeight = 325
+
 	local mainFrame = Instance.new("Frame")
 	mainFrame.Name = "MainPanel"
-	mainFrame.Size = UDim2.new(0, 245, 0, 228)
-	mainFrame.Position = UDim2.new(0.03, 0, 0.22, 0)
+	mainFrame.Size = UDim2.new(0, panelWidth, 0, panelHeight)
+	mainFrame.Position = UDim2.new(0.03, 0, 0.18, 0)
 	mainFrame.BackgroundColor3 = Color3.fromRGB(16, 22, 42)
 	mainFrame.BorderSizePixel = 0
 	mainFrame.Active = true
 	mainFrame.Draggable = true
 	mainFrame.Parent = gui
 
-	Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 12)
+	Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 14)
 
 	local stroke = Instance.new("UIStroke")
 	stroke.Color = Color3.fromRGB(235, 190, 75)
-	stroke.Thickness = 1.5
+	stroke.Thickness = 2
 	stroke.Parent = mainFrame
 
 	local titleLabel = Instance.new("TextLabel")
-	titleLabel.Size = UDim2.new(1, -42, 0, 32)
-	titleLabel.Position = UDim2.new(0, 10, 0, 4)
+	titleLabel.Size = UDim2.new(1, -48, 0, 38)
+	titleLabel.Position = UDim2.new(0, 12, 0, 5)
 	titleLabel.BackgroundTransparency = 1
 	titleLabel.Text = "حيدر صگاركم"
 	titleLabel.TextColor3 = Color3.fromRGB(255, 215, 95)
 	titleLabel.Font = Enum.Font.GothamBold
-	titleLabel.TextSize = 15
+	titleLabel.TextSize = 18
 	titleLabel.TextXAlignment = Enum.TextXAlignment.Right
 	titleLabel.Parent = mainFrame
 
 	local minBtn = Instance.new("TextButton")
-	minBtn.Size = UDim2.new(0, 26, 0, 26)
-	minBtn.Position = UDim2.new(1, -32, 0, 7)
+	minBtn.Size = UDim2.new(0, 32, 0, 32)
+	minBtn.Position = UDim2.new(1, -38, 0, 8)
 	minBtn.BackgroundColor3 = Color3.fromRGB(30, 40, 72)
 	minBtn.Text = "-"
 	minBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 	minBtn.Font = Enum.Font.GothamBold
-	minBtn.TextSize = 16
+	minBtn.TextSize = 18
 	minBtn.Parent = mainFrame
-	Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 6)
+	Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 8)
 
 	local contentFrame = Instance.new("Frame")
-	contentFrame.Size = UDim2.new(1, -16, 1, -42)
-	contentFrame.Position = UDim2.new(0, 8, 0, 38)
+	contentFrame.Size = UDim2.new(1, -20, 1, -50)
+	contentFrame.Position = UDim2.new(0, 10, 0, 46)
 	contentFrame.BackgroundTransparency = 1
 	contentFrame.Parent = mainFrame
 
 	local function makeToggle(text, yPos, onClick)
 		local btn = Instance.new("TextButton")
-		btn.Size = UDim2.new(1, 0, 0, 34)
+		btn.Size = UDim2.new(1, 0, 0, 42)
 		btn.Position = UDim2.new(0, 0, 0, yPos)
 		btn.Font = Enum.Font.GothamBold
-		btn.TextSize = 12
+		btn.TextSize = 14
 		btn.TextColor3 = Color3.fromRGB(255, 255, 255)
 		btn.Parent = contentFrame
-		Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+		Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 10)
 		btn.MouseButton1Click:Connect(onClick)
 		return btn, text
 	end
@@ -239,7 +242,30 @@ local function buildUI()
 		uiRefs.updateButtons()
 	end)
 
-	local chaseBtn, chaseBaseText = makeToggle("ملاحقة أقرب لاعب بالقنبلة", 40, function()
+	local spinSpeedLabel = Instance.new("TextLabel")
+	spinSpeedLabel.Size = UDim2.new(1, 0, 0, 22)
+	spinSpeedLabel.Position = UDim2.new(0, 0, 0, 45)
+	spinSpeedLabel.BackgroundTransparency = 1
+	spinSpeedLabel.TextColor3 = Color3.fromRGB(255, 225, 130)
+	spinSpeedLabel.Font = Enum.Font.GothamBold
+	spinSpeedLabel.TextSize = 13
+	spinSpeedLabel.TextXAlignment = Enum.TextXAlignment.Right
+	spinSpeedLabel.Parent = contentFrame
+
+	local spinTrack = Instance.new("Frame")
+	spinTrack.Size = UDim2.new(1, 0, 0, 22)
+	spinTrack.Position = UDim2.new(0, 0, 0, 69)
+	spinTrack.BackgroundColor3 = Color3.fromRGB(32, 44, 80)
+	spinTrack.Parent = contentFrame
+	Instance.new("UICorner", spinTrack).CornerRadius = UDim.new(0, 8)
+
+	local spinFill = Instance.new("Frame")
+	spinFill.Size = UDim2.new(math.clamp((STATE.SpinSpeed - 5) / 55, 0, 1), 0, 1, 0)
+	spinFill.BackgroundColor3 = Color3.fromRGB(235, 190, 75)
+	spinFill.Parent = spinTrack
+	Instance.new("UICorner", spinFill).CornerRadius = UDim.new(0, 8)
+
+	local chaseBtn, chaseBaseText = makeToggle("ملاحقة أقرب لاعب بالقنبلة", 100, function()
 		STATE.ChaseBombEnabled = not STATE.ChaseBombEnabled
 		if not STATE.ChaseBombEnabled then
 			local _, hum = getCharacterData()
@@ -251,36 +277,47 @@ local function buildUI()
 		uiRefs.updateButtons()
 	end)
 
-	local ipadBtn, ipadBaseText = makeToggle("شاشة الأيباد", 80, function()
+	local ipadBtn, ipadBaseText = makeToggle("شاشة الأيباد", 148, function()
 		STATE.IpadViewEnabled = not STATE.IpadViewEnabled
 		applyCameraFOV()
 		uiRefs.updateButtons()
 	end)
 
 	local fovLabel = Instance.new("TextLabel")
-	fovLabel.Size = UDim2.new(1, 0, 0, 20)
-	fovLabel.Position = UDim2.new(0, 0, 0, 120)
+	fovLabel.Size = UDim2.new(1, 0, 0, 22)
+	fovLabel.Position = UDim2.new(0, 0, 0, 194)
 	fovLabel.BackgroundTransparency = 1
 	fovLabel.TextColor3 = Color3.fromRGB(220, 230, 255)
 	fovLabel.Font = Enum.Font.Gotham
-	fovLabel.TextSize = 11
+	fovLabel.TextSize = 13
 	fovLabel.TextXAlignment = Enum.TextXAlignment.Right
 	fovLabel.Parent = contentFrame
 
 	local sliderTrack = Instance.new("Frame")
-	sliderTrack.Size = UDim2.new(1, 0, 0, 18)
-	sliderTrack.Position = UDim2.new(0, 0, 0, 142)
+	sliderTrack.Size = UDim2.new(1, 0, 0, 22)
+	sliderTrack.Position = UDim2.new(0, 0, 0, 218)
 	sliderTrack.BackgroundColor3 = Color3.fromRGB(32, 44, 80)
 	sliderTrack.Parent = contentFrame
-	Instance.new("UICorner", sliderTrack).CornerRadius = UDim.new(0, 6)
+	Instance.new("UICorner", sliderTrack).CornerRadius = UDim.new(0, 8)
 
 	local sliderFill = Instance.new("Frame")
 	sliderFill.Size = UDim2.new((STATE.IpadFOV - 70) / 50, 0, 1, 0)
 	sliderFill.BackgroundColor3 = Color3.fromRGB(235, 190, 75)
 	sliderFill.Parent = sliderTrack
-	Instance.new("UICorner", sliderFill).CornerRadius = UDim.new(0, 6)
+	Instance.new("UICorner", sliderFill).CornerRadius = UDim.new(0, 8)
 
-	local draggingSlider = false
+	local draggingSpin = false
+	local draggingFov = false
+
+	local function updateSpinFromX(inputX)
+		local absPos = spinTrack.AbsolutePosition.X
+		local absSize = spinTrack.AbsoluteSize.X
+		if absSize <= 0 then return end
+		local ratio = math.clamp((inputX - absPos) / absSize, 0, 1)
+		STATE.SpinSpeed = math.floor(5 + (ratio * 55))
+		spinFill.Size = UDim2.new(ratio, 0, 1, 0)
+		spinSpeedLabel.Text = "سرعة الـ Spin: " .. tostring(STATE.SpinSpeed)
+	end
 
 	local function updateSliderFromX(inputX)
 		local absPos = sliderTrack.AbsolutePosition.X
@@ -295,22 +332,34 @@ local function buildUI()
 		end
 	end
 
+	spinTrack.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			draggingSpin = true
+			updateSpinFromX(input.Position.X)
+		end
+	end)
+
 	sliderTrack.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			draggingSlider = true
+			draggingFov = true
 			updateSliderFromX(input.Position.X)
 		end
 	end)
 
 	UserInputService.InputChanged:Connect(function(input)
-		if draggingSlider and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-			updateSliderFromX(input.Position.X)
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			if draggingSpin then
+				updateSpinFromX(input.Position.X)
+			elseif draggingFov then
+				updateSliderFromX(input.Position.X)
+			end
 		end
 	end)
 
 	UserInputService.InputEnded:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			draggingSlider = false
+			draggingSpin = false
+			draggingFov = false
 		end
 	end)
 
@@ -318,7 +367,7 @@ local function buildUI()
 	minBtn.MouseButton1Click:Connect(function()
 		minimized = not minimized
 		contentFrame.Visible = not minimized
-		mainFrame.Size = minimized and UDim2.new(0, 245, 0, 40) or UDim2.new(0, 245, 0, 228)
+		mainFrame.Size = minimized and UDim2.new(0, panelWidth, 0, 46) or UDim2.new(0, panelWidth, 0, panelHeight)
 		minBtn.Text = minimized and "+" or "-"
 	end)
 
@@ -331,8 +380,12 @@ local function buildUI()
 		styleBtn(chaseBtn, chaseBaseText, STATE.ChaseBombEnabled)
 		styleBtn(ipadBtn, ipadBaseText, STATE.IpadViewEnabled)
 
-		local ratio = math.clamp((STATE.IpadFOV - 70) / 50, 0, 1)
-		sliderFill.Size = UDim2.new(ratio, 0, 1, 0)
+		local spinRatio = math.clamp((STATE.SpinSpeed - 5) / 55, 0, 1)
+		spinFill.Size = UDim2.new(spinRatio, 0, 1, 0)
+		spinSpeedLabel.Text = "سرعة الـ Spin: " .. tostring(STATE.SpinSpeed)
+
+		local fovRatio = math.clamp((STATE.IpadFOV - 70) / 50, 0, 1)
+		sliderFill.Size = UDim2.new(fovRatio, 0, 1, 0)
 		fovLabel.Text = "حجم شاشة الأيباد: " .. tostring(STATE.IpadFOV)
 	end
 
@@ -381,7 +434,6 @@ RunService.Heartbeat:Connect(function(dt)
 		end
 	end
 
-	-- دوران مستمر وسريع حول محور Y فقط بدون اهتزاز
 	if STATE.SpinEnabled then
 		hum.AutoRotate = false
 		spinAngle = (spinAngle + (dt * STATE.SpinSpeed)) % (math.pi * 2)
