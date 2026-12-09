@@ -11,7 +11,7 @@ local STATE = {
 	ChaseBombEnabled = false,
 	IpadViewEnabled = false,
 	IpadFOV = 95,
-	SpinSpeed = 8.5, -- سرعة Spin متوسطة ومستمرة (راديان/ثانية)
+	SpinSpeed = 24, -- دوران قوي ومستمر حول محور Y بدون اهتزاز
 	DefaultFOV = 70
 }
 
@@ -227,7 +227,7 @@ local function buildUI()
 		return btn, text
 	end
 
-	local spinBtn, spinBaseText = makeToggle("دوران Spin (R6)", 0, function()
+	local spinBtn, spinBaseText = makeToggle("دوران Spin قوي (R6)", 0, function()
 		STATE.SpinEnabled = not STATE.SpinEnabled
 		if not STATE.SpinEnabled then
 			spinAngle = 0
@@ -364,7 +364,6 @@ RunService.Heartbeat:Connect(function(dt)
 
 	local chasingNow = false
 
-	-- التوجه نحو أقرب لاعب فقط عند امتلاك القنبلة
 	if STATE.ChaseBombEnabled and hasBomb(char) then
 		local targetRoot = getNearestPlayerRoot(root)
 		if targetRoot then
@@ -382,7 +381,7 @@ RunService.Heartbeat:Connect(function(dt)
 		end
 	end
 
-	-- دوران Spin مستمر وسريع باعتدال (بدون اهتزاز وبدون ميلان وبدون شيء باليد)
+	-- دوران مستمر وسريع حول محور Y فقط بدون اهتزاز
 	if STATE.SpinEnabled then
 		hum.AutoRotate = false
 		spinAngle = (spinAngle + (dt * STATE.SpinSpeed)) % (math.pi * 2)
