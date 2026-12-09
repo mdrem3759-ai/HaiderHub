@@ -1,118 +1,148 @@
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
 
 local player = Players.LocalPlayer
+local camera = workspace.CurrentCamera
 
-local CONFIG = {
-	Enabled = false,
-	SpinSpeed = 9.5,         -- سرعة هز الشخصية (سريع ولكن مو سريع كلش)
-	StrafePulseRate = 6.5,   -- نبضة التمايل الجانبي
-	ChaseSpeedBoost = 4,     -- زيادة سرعة المشي عند امتلاك القنبلة (0 إذا تريد سرعة الماب الأصلية)
-	MaxChaseDistance = 250   -- أقصى مسافة للبحث عن أقرب لاعب
+local STATE = {
+	ShakeEnabled = false,
+	ChaseBombEnabled = false,
+	IpadViewEnabled = false,
+	IpadFOV = 95,
+	ShakeSpeed = 11,
+	ShakeStrength = 0.65,
+	DefaultFOV = 70
 }
 
-local elapsedTime = 0
-local defaultWalkSpeed = nil
-local toggleButton = nil
+local elapsed = 0
+local deathConnection = nil
+local uiRefs = {}
 
-local function getCharacterData()
-	local char = player.Character
-	if not char then return nil end
+local function getUiParent()
+	local ok, result = pcall(function()
+		if gethui then
+			return gethui()
+		end
+		return CoreGui
+	end)
+	if ok and result then
+		return result
+	end
+	return player:WaitForChild("PlayerGui")
+end
 
-	local humanoid = char:FindFirstChildOfClass("Humanoid")
-	local root = char:FindFirstChild("HumanoidRootPart")
-	if not humanoid or not root or humanoid.Health <= 0 then
+local function getCharacterData(char)
+	local targetChar = char or player.Character
+	if not targetChar then return nil end
+	local hum = targetChar:FindFirstChildOfClass("Humanoid")
+	local root = targetChar:FindFirstChild("HumanoidRootPart")
+	if not hum or not root or hum.Health <= 0 then
 		return nil
 	end
-
-	return char, humanoid, root
+	return targetChar, hum, root
 end
 
-local function restoreNormalState()
-	local _, humanoid = getCharacterData()
-	if humanoid then
-		humanoid.AutoRotate = true
-		if defaultWalkSpeed then
-			humanoid.WalkSpeed = defaultWalkSpeed
-		end
-		humanoid:Move(Vector3.zero, false)
+local function applyCameraFOV()
+	if not camera or not camera.Parent then
+		camera = workspace.CurrentCamera
 	end
-end
+	if not camera then return end
 
-local function setEnabled(state)
-	CONFIG.Enabled = state
-	if not CONFIG.Enabled then
-		restoreNormalState()
+	if STATE.IpadViewEnabled then
+		camera.FieldOfView = math.clamp(STATE.IpadFOV, 70, 120)
 	else
-		local _, humanoid = getCharacterData()
-		if humanoid and not defaultWalkSpeed then
-			defaultWalkSpeed = humanoid.WalkSpeed
-		end
-	end
-
-	if toggleButton then
-		if CONFIG.Enabled then
-			toggleButton.Text = "AUTO: ON"
-			toggleButton.BackgroundColor3 = Color3.fromRGB(20, 105, 65)
-		else
-			toggleButton.Text = "AUTO: OFF"
-			toggleButton.BackgroundColor3 = Color3.fromRGB(25, 35, 65)
-		end
+		camera.FieldOfView = STATE.DefaultFOV
 	end
 end
 
--- فحص هل القنبلة موجودة بيد اللاعب أو حقيبته أو قيم الشخصية
+local function resetAllStatesOnDeath()
+	STATE.ShakeEnabled = false
+	STATE.ChaseBombEnabled = false
+
+	local _, hum = getCharacterData()
+	if hum then
+		hum.AutoRotate = true
+		hum:Move(Vector3.zero, false)
+	end
+
+	if uiRefs.updateButtons then
+		uiRefs.updateButtons()
+	end
+end
+
+local function bindCharacterLifecycle(char)
+	if deathConnection then
+		deathConnection:Disconnect()
+		deathConnection = nil
+	end
+
+	local hum = char:WaitForChild("Humanoid", 10)
+	if hum then
+		hum.AutoRotate = true
+		deathConnection = hum.Died:Connect(function()
+			resetAllStatesOnDeath()
+		end)
+	end
+
+	applyCameraFOV()
+end
+
 local function hasBomb(char)
 	if not char then return false end
 
-	local function nameMatchesBomb(obj)
-		local lowerName = string.lower(obj.Name)
-		return string.find(lowerName, "bomb") ~= nil or string.find(lowerName, "timebomb") ~= nil
-	end
-
 	for _, item in ipairs(char:GetChildren()) do
-		if item:IsA("Tool") and nameMatchesBomb(item) then
-			return true
-		end
-	end
-
-	local backpack = player:FindFirstChildOfClass("Backpack")
-	if backpack then
-		for _, item in ipairs(backpack:GetChildren()) do
-			if item:IsA("Tool") and nameMatchesBomb(item) then
+		if item:IsA("Tool") then
+			local n = string.lower(item.Name)
+			if string.find(n, "bomb") or string.find(n, "قنبلة") or string.find(n, "time") then
 				return true
 			end
 		end
 	end
 
-	for _, desc in ipairs(char:GetDescendants()) do
-		if (desc:IsA("BoolValue") and desc.Value == true and nameMatchesBomb(desc))
-			or (desc:IsA("ObjectValue") and desc.Value == char and nameMatchesBomb(desc))
-			or (desc:IsA("StringValue") and string.lower(desc.Value) == string.lower(player.Name) and nameMatchesBomb(desc)) then
-			return true
+	local backpack = player:FindFirstChild("Backpack")
+	if backpack then
+		for _, item in ipairs(backpack:GetChildren()) do
+			if item:IsA("Tool") then
+				local n = string.lower(item.Name)
+				if string.find(n, "bomb") or string.find(n, "قنبلة") or string.find(n, "time") then
+					return true
+				end
+			end
+		end
+	end
+
+	if char:GetAttribute("HasBomb") == true or char:GetAttribute("Bomb") == true then
+		return true
+	end
+
+	for _, obj in ipairs(char:GetDescendants()) do
+		local n = string.lower(obj.Name)
+		if string.find(n, "bomb") or string.find(n, "قنبلة") then
+			if obj:IsA("BoolValue") and obj.Value == true then
+				return true
+			elseif obj:IsA("BasePart") or obj:IsA("BillboardGui") or obj:IsA("PointLight") or obj:IsA("ParticleEmitter") then
+				return true
+			end
 		end
 	end
 
 	return false
 end
 
--- إيجاد أقرب لاعب حي آخر
-local function findNearestPlayer(myRoot)
+local function getNearestPlayerRoot(myRoot)
 	local nearestRoot = nil
-	local shortestDist = CONFIG.MaxChaseDistance
+	local shortestDist = math.huge
 
 	for _, otherPlayer in ipairs(Players:GetPlayers()) do
-		if otherPlayer ~= player then
-			local otherChar = otherPlayer.Character
-			if otherChar then
-				local otherHum = otherChar:FindFirstChildOfClass("Humanoid")
-				local otherRoot = otherChar:FindFirstChild("HumanoidRootPart")
-				if otherHum and otherRoot and otherHum.Health > 0 then
-					local dist = (otherRoot.Position - myRoot.Position).Magnitude
-					if dist < shortestDist then
-						shortestDist = dist
-						nearestRoot = otherRoot
-					end
+		if otherPlayer ~= player and otherPlayer.Character then
+			local _, otherHum, otherRoot = getCharacterData(otherPlayer.Character)
+			if otherHum and otherRoot then
+				local dist = (otherRoot.Position - myRoot.Position).Magnitude
+				if dist < shortestDist then
+					shortestDist = dist
+					nearestRoot = otherRoot
 				end
 			end
 		end
@@ -121,378 +151,259 @@ local function findNearestPlayer(myRoot)
 	return nearestRoot
 end
 
--- واجهة زر التشغيل والإيقاف
-local function createToggleGui()
-	local playerGui = player:WaitForChild("PlayerGui")
-	local oldGui = playerGui:FindFirstChild("AutoBombJitterGui")
-	if oldGui then
-		oldGui:Destroy()
+local function buildUI()
+	local parentGui = getUiParent()
+	local existing = parentGui:FindFirstChild("HaiderSgarDeltaGui")
+	if existing then
+		existing:Destroy()
 	end
 
-	local screenGui = Instance.new("ScreenGui")
-	screenGui.Name = "AutoBombJitterGui"
-	screenGui.ResetOnSpawn = false
-	screenGui.Parent = playerGui
-
-	toggleButton = Instance.new("TextButton")
-	toggleButton.Name = "ToggleButton"
-	toggleButton.Size = UDim2.new(0, 135, 0, 42)
-	toggleButton.Position = UDim2.new(0.5, -67, 0.14, 0)
-	toggleButton.BackgroundColor3 = Color3.fromRGB(25, 35, 65)
-	toggleButton.TextColor3 = Color3.fromRGB(255, 215, 90)
-	toggleButton.Font = Enum.Font.GothamBold
-	toggleButton.TextSize = 14
-	toggleButton.Text = "AUTO: OFF"
-	toggleButton.Active = true
-	toggleButton.Draggable = true
-	toggleButton.Parent = screenGui
-
-	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(0, 10)
-	corner.Parent = toggleButton
-
-	toggleButton.MouseButton1Click:Connect(function()
-		setEnabled(not CONFIG.Enabled)
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "HaiderSgarDeltaGui"
+	gui.ResetOnSpawn = false
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	pcall(function()
+		gui.Parent = parentGui
 	end)
+	if not gui.Parent then
+		gui.Parent = player:WaitForChild("PlayerGui")
+	end
+
+	local mainFrame = Instance.new("Frame")
+	mainFrame.Name = "MainPanel"
+	mainFrame.Size = UDim2.new(0, 245, 0, 228)
+	mainFrame.Position = UDim2.new(0.03, 0, 0.22, 0)
+	mainFrame.BackgroundColor3 = Color3.fromRGB(16, 22, 42)
+	mainFrame.BorderSizePixel = 0
+	mainFrame.Active = true
+	mainFrame.Draggable = true
+	mainFrame.Parent = gui
+
+	Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 12)
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Color3.fromRGB(235, 190, 75)
+	stroke.Thickness = 1.5
+	stroke.Parent = mainFrame
+
+	local titleLabel = Instance.new("TextLabel")
+	titleLabel.Size = UDim2.new(1, -42, 0, 32)
+	titleLabel.Position = UDim2.new(0, 10, 0, 4)
+	titleLabel.BackgroundTransparency = 1
+	titleLabel.Text = "حيدر صگاركم"
+	titleLabel.TextColor3 = Color3.fromRGB(255, 215, 95)
+	titleLabel.Font = Enum.Font.GothamBold
+	titleLabel.TextSize = 15
+	titleLabel.TextXAlignment = Enum.TextXAlignment.Right
+	titleLabel.Parent = mainFrame
+
+	local minBtn = Instance.new("TextButton")
+	minBtn.Size = UDim2.new(0, 26, 0, 26)
+	minBtn.Position = UDim2.new(1, -32, 0, 7)
+	minBtn.BackgroundColor3 = Color3.fromRGB(30, 40, 72)
+	minBtn.Text = "-"
+	minBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	minBtn.Font = Enum.Font.GothamBold
+	minBtn.TextSize = 16
+	minBtn.Parent = mainFrame
+	Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 6)
+
+	local contentFrame = Instance.new("Frame")
+	contentFrame.Size = UDim2.new(1, -16, 1, -42)
+	contentFrame.Position = UDim2.new(0, 8, 0, 38)
+	contentFrame.BackgroundTransparency = 1
+	contentFrame.Parent = mainFrame
+
+	local function makeToggle(text, yPos, onClick)
+		local btn = Instance.new("TextButton")
+		btn.Size = UDim2.new(1, 0, 0, 34)
+		btn.Position = UDim2.new(0, 0, 0, yPos)
+		btn.Font = Enum.Font.GothamBold
+		btn.TextSize = 12
+		btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		btn.Parent = contentFrame
+		Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+		btn.MouseButton1Click:Connect(onClick)
+		return btn, text
+	end
+
+	local shakeBtn, shakeBaseText = makeToggle("اهتزاز الشخصية (R6)", 0, function()
+		STATE.ShakeEnabled = not STATE.ShakeEnabled
+		if not STATE.ShakeEnabled then
+			local _, hum = getCharacterData()
+			if hum then
+				hum.AutoRotate = not STATE.ChaseBombEnabled
+			end
+		end
+		uiRefs.updateButtons()
+	end)
+
+	local chaseBtn, chaseBaseText = makeToggle("ملاحقة أقرب لاعب بالقنبلة", 40, function()
+		STATE.ChaseBombEnabled = not STATE.ChaseBombEnabled
+		if not STATE.ChaseBombEnabled then
+			local _, hum = getCharacterData()
+			if hum then
+				hum.AutoRotate = not STATE.ShakeEnabled
+				hum:Move(Vector3.zero, false)
+			end
+		end
+		uiRefs.updateButtons()
+	end)
+
+	local ipadBtn, ipadBaseText = makeToggle("شاشة الأيباد", 80, function()
+		STATE.IpadViewEnabled = not STATE.IpadViewEnabled
+		applyCameraFOV()
+		uiRefs.updateButtons()
+	end)
+
+	local fovLabel = Instance.new("TextLabel")
+	fovLabel.Size = UDim2.new(1, 0, 0, 20)
+	fovLabel.Position = UDim2.new(0, 0, 0, 120)
+	fovLabel.BackgroundTransparency = 1
+	fovLabel.TextColor3 = Color3.fromRGB(220, 230, 255)
+	fovLabel.Font = Enum.Font.Gotham
+	fovLabel.TextSize = 11
+	fovLabel.TextXAlignment = Enum.TextXAlignment.Right
+	fovLabel.Parent = contentFrame
+
+	local sliderTrack = Instance.new("Frame")
+	sliderTrack.Size = UDim2.new(1, 0, 0, 18)
+	sliderTrack.Position = UDim2.new(0, 0, 0, 142)
+	sliderTrack.BackgroundColor3 = Color3.fromRGB(32, 44, 80)
+	sliderTrack.Parent = contentFrame
+	Instance.new("UICorner", sliderTrack).CornerRadius = UDim.new(0, 6)
+
+	local sliderFill = Instance.new("Frame")
+	sliderFill.Size = UDim2.new((STATE.IpadFOV - 70) / 50, 0, 1, 0)
+	sliderFill.BackgroundColor3 = Color3.fromRGB(235, 190, 75)
+	sliderFill.Parent = sliderTrack
+	Instance.new("UICorner", sliderFill).CornerRadius = UDim.new(0, 6)
+
+	local draggingSlider = false
+
+	local function updateSliderFromX(inputX)
+		local absPos = sliderTrack.AbsolutePosition.X
+		local absSize = sliderTrack.AbsoluteSize.X
+		if absSize <= 0 then return end
+		local ratio = math.clamp((inputX - absPos) / absSize, 0, 1)
+		STATE.IpadFOV = math.floor(70 + (ratio * 50))
+		sliderFill.Size = UDim2.new(ratio, 0, 1, 0)
+		fovLabel.Text = "حجم شاشة الأيباد: " .. tostring(STATE.IpadFOV)
+		if STATE.IpadViewEnabled then
+			applyCameraFOV()
+		end
+	end
+
+	sliderTrack.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			draggingSlider = true
+			updateSliderFromX(input.Position.X)
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if draggingSlider and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			updateSliderFromX(input.Position.X)
+		end
+	end)
+
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			draggingSlider = false
+		end
+	end)
+
+	local minimized = false
+	minBtn.MouseButton1Click:Connect(function()
+		minimized = not minimized
+		contentFrame.Visible = not minimized
+		mainFrame.Size = minimized and UDim2.new(0, 245, 0, 40) or UDim2.new(0, 245, 0, 228)
+		minBtn.Text = minimized and "+" or "-"
+	end)
+
+	uiRefs.updateButtons = function()
+		local function styleBtn(btn, base, active)
+			btn.Text = base .. (active and " : شغال" or " : مطفي")
+			btn.BackgroundColor3 = active and Color3.fromRGB(24, 115, 70) or Color3.fromRGB(36, 48, 86)
+		end
+		styleBtn(shakeBtn, shakeBaseText, STATE.ShakeEnabled)
+		styleBtn(chaseBtn, chaseBaseText, STATE.ChaseBombEnabled)
+		styleBtn(ipadBtn, ipadBaseText, STATE.IpadViewEnabled)
+
+		local ratio = math.clamp((STATE.IpadFOV - 70) / 50, 0, 1)
+		sliderFill.Size = UDim2.new(ratio, 0, 1, 0)
+		fovLabel.Text = "حجم شاشة الأيباد: " .. tostring(STATE.IpadFOV)
+	end
+
+	uiRefs.updateButtons()
 end
 
--- إيقاف السكربت تلقائياً عند الموت أو اختفاء الشخصية
-local function hookCharacter(char)
-	setEnabled(false)
-	defaultWalkSpeed = nil
-
-	local humanoid = char:WaitForChild("Humanoid")
-	defaultWalkSpeed = humanoid.WalkSpeed
-
-	humanoid.Died:Connect(function()
-		setEnabled(false)
-	end)
-end
-
+buildUI()
 if player.Character then
-	hookCharacter(player.Character)
+	bindCharacterLifecycle(player.Character)
 end
 
 player.CharacterAdded:Connect(function(newChar)
-	hookCharacter(newChar)
+	resetAllStatesOnDeath()
+	bindCharacterLifecycle(newChar)
 end)
 
-createToggleGui()
-
--- الحلقة الرئيسية
 RunService.Heartbeat:Connect(function(dt)
-	if not CONFIG.Enabled then return end
-
-	local char, humanoid, root = getCharacterData()
+	local char, hum, root = getCharacterData()
 	if not char then
-		setEnabled(false)
+		if STATE.ShakeEnabled or STATE.ChaseBombEnabled then
+			resetAllStatesOnDeath()
+		end
 		return
 	end
 
-	elapsedTime += dt
-	humanoid.AutoRotate = false
+	if STATE.IpadViewEnabled and camera and camera.FieldOfView ~= STATE.IpadFOV then
+		camera.FieldOfView = STATE.IpadFOV
+	end
 
-	-- هز الشخصية يمين ويسار وبكل الاتجاهات بسرعة متوسطة/سريعة ولكن مو مبالغ بيها
-	local yawWave = math.sin(elapsedTime * CONFIG.SpinSpeed) * 0.95 + math.cos(elapsedTime * (CONFIG.SpinSpeed * 1.65)) * 0.45
-	local pitchTilt = math.sin(elapsedTime * (CONFIG.SpinSpeed * 1.2)) * 0.08
-	local rollTilt = math.cos(elapsedTime * (CONFIG.SpinSpeed * 1.4)) * 0.09
+	local isMoving = hum.MoveDirection.Magnitude > 0.05
+	local chasingNow = false
 
-	local moveVec = Vector3.zero
-
-	-- إذا القنبلة عندك يتجه لأقرب لاعب
-	if hasBomb(char) then
-		local targetRoot = findNearestPlayer(root)
+	if STATE.ChaseBombEnabled and hasBomb(char) then
+		local targetRoot = getNearestPlayerRoot(root)
 		if targetRoot then
+			chasingNow = true
 			local toTarget = targetRoot.Position - root.Position
 			local flatDir = Vector3.new(toTarget.X, 0, toTarget.Z)
-
-			if flatDir.Magnitude > 1.5 then
-				local dirUnit = flatDir.Unit
-				local sideVec = Vector3.new(-dirUnit.Z, 0, dirUnit.X)
-				local zigZag = math.sin(elapsedTime * CONFIG.StrafePulseRate) * 0.35
-				moveVec = (dirUnit + sideVec * zigZag).Unit
-			end
-		end
-
-		if CONFIG.ChaseSpeedBoost > 0 and defaultWalkSpeed then
-			humanoid.WalkSpeed = defaultWalkSpeed + CONFIG.ChaseSpeedBoost
-		end
-	else
-		if defaultWalkSpeed and humanoid.WalkSpeed ~= defaultWalkSpeed then
-			humanoid.WalkSpeed = defaultWalkSpeed
-		end
-
-		-- تمايل خفيف بدون سحب الكاميرا أو إجبار حركة قوية إذا مو عندك القنبلة
-		local currentMove = humanoid.MoveDirection
-		if currentMove.Magnitude > 0.05 then
-			local rightVec = Vector3.new(-currentMove.Z, 0, currentMove.X)
-			local strafe = rightVec * (math.sin(elapsedTime * CONFIG.StrafePulseRate) * 0.25)
-			local combined = currentMove + strafe
-			if combined.Magnitude > 0 then
-				moveVec = combined.Unit
+			if flatDir.Magnitude > 0.2 then
+				hum.AutoRotate = false
+				local lookYaw = math.atan2(-flatDir.X, -flatDir.Z)
+				local shakeYaw = STATE.ShakeEnabled and (math.sin(os.clock() * STATE.ShakeSpeed) * 0.45) or 0
+				root.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, lookYaw + shakeYaw, 0)
+				hum:Move(flatDir.Unit, false)
 			end
 		end
 	end
 
-	-- تطبيق الدوران والهز على موقع الشخصية مع الحفاظ على مكانها
-	local basePos = root.Position
-	local baseYaw = 0
-	if moveVec.Magnitude > 0.05 then
-		baseYaw = math.atan2(-moveVec.X, -moveVec.Z)
-		humanoid:Move(moveVec, false)
-	else
-		local _, currentY, _ = root.CFrame:ToOrientation()
-		baseYaw = currentY
-	end
+	if STATE.ShakeEnabled then
+		elapsed += dt * STATE.ShakeSpeed
 
-	root.CFrame = CFrame.new(basePos) * CFrame.Angles(0, baseYaw + yawWave, 0) * CFrame.Angles(pitchTilt, 0, rollTilt)
-end)
-local Players = game:GetService("Players")
-local RunService = game:GetService("RunService")
+		local yawOsc = math.sin(elapsed) * STATE.ShakeStrength
+		local pitchOsc = math.cos(elapsed * 1.35) * (STATE.ShakeStrength * 0.22)
+		local rollOsc = math.sin(elapsed * 1.7) * (STATE.ShakeStrength * 0.35)
 
-local player = Players.LocalPlayer
-
-local CONFIG = {
-	Enabled = false,
-	SpinSpeed = 9.5,         -- سرعة هز الشخصية (سريع ولكن مو سريع كلش)
-	StrafePulseRate = 6.5,   -- نبضة التمايل الجانبي
-	ChaseSpeedBoost = 4,     -- زيادة سرعة المشي عند امتلاك القنبلة (0 إذا تريد سرعة الماب الأصلية)
-	MaxChaseDistance = 250   -- أقصى مسافة للبحث عن أقرب لاعب
-}
-
-local elapsedTime = 0
-local defaultWalkSpeed = nil
-local toggleButton = nil
-
-local function getCharacterData()
-	local char = player.Character
-	if not char then return nil end
-
-	local humanoid = char:FindFirstChildOfClass("Humanoid")
-	local root = char:FindFirstChild("HumanoidRootPart")
-	if not humanoid or not root or humanoid.Health <= 0 then
-		return nil
-	end
-
-	return char, humanoid, root
-end
-
-local function restoreNormalState()
-	local _, humanoid = getCharacterData()
-	if humanoid then
-		humanoid.AutoRotate = true
-		if defaultWalkSpeed then
-			humanoid.WalkSpeed = defaultWalkSpeed
+		if not chasingNow then
+			hum.AutoRotate = false
+			local baseYaw = isMoving and math.atan2(-hum.MoveDirection.X, -hum.MoveDirection.Z) or 0
+			root.CFrame = CFrame.new(root.Position) * CFrame.Angles(pitchOsc, baseYaw + yawOsc, rollOsc)
 		end
-		humanoid:Move(Vector3.zero, false)
-	end
-end
 
-local function setEnabled(state)
-	CONFIG.Enabled = state
-	if not CONFIG.Enabled then
-		restoreNormalState()
-	else
-		local _, humanoid = getCharacterData()
-		if humanoid and not defaultWalkSpeed then
-			defaultWalkSpeed = humanoid.WalkSpeed
-		end
-	end
-
-	if toggleButton then
-		if CONFIG.Enabled then
-			toggleButton.Text = "AUTO: ON"
-			toggleButton.BackgroundColor3 = Color3.fromRGB(20, 105, 65)
-		else
-			toggleButton.Text = "AUTO: OFF"
-			toggleButton.BackgroundColor3 = Color3.fromRGB(25, 35, 65)
-		end
-	end
-end
-
--- فحص هل القنبلة موجودة بيد اللاعب أو حقيبته أو قيم الشخصية
-local function hasBomb(char)
-	if not char then return false end
-
-	local function nameMatchesBomb(obj)
-		local lowerName = string.lower(obj.Name)
-		return string.find(lowerName, "bomb") ~= nil or string.find(lowerName, "timebomb") ~= nil
-	end
-
-	for _, item in ipairs(char:GetChildren()) do
-		if item:IsA("Tool") and nameMatchesBomb(item) then
-			return true
-		end
-	end
-
-	local backpack = player:FindFirstChildOfClass("Backpack")
-	if backpack then
-		for _, item in ipairs(backpack:GetChildren()) do
-			if item:IsA("Tool") and nameMatchesBomb(item) then
-				return true
+		if isMoving and not chasingNow then
+			local rightVec = camera and camera.CFrame.RightVector or Vector3.new(1, 0, 0)
+			local strafeSide = rightVec * (math.sin(elapsed * 1.2) * 0.55)
+			local dir = (hum.MoveDirection + strafeSide)
+			if dir.Magnitude > 0 then
+				hum:Move(dir.Unit, false)
 			end
 		end
-	end
-
-	for _, desc in ipairs(char:GetDescendants()) do
-		if (desc:IsA("BoolValue") and desc.Value == true and nameMatchesBomb(desc))
-			or (desc:IsA("ObjectValue") and desc.Value == char and nameMatchesBomb(desc))
-			or (desc:IsA("StringValue") and string.lower(desc.Value) == string.lower(player.Name) and nameMatchesBomb(desc)) then
-			return true
+	elseif not chasingNow then
+		if not hum.AutoRotate then
+			hum.AutoRotate = true
 		end
 	end
-
-	return false
-end
-
--- إيجاد أقرب لاعب حي آخر
-local function findNearestPlayer(myRoot)
-	local nearestRoot = nil
-	local shortestDist = CONFIG.MaxChaseDistance
-
-	for _, otherPlayer in ipairs(Players:GetPlayers()) do
-		if otherPlayer ~= player then
-			local otherChar = otherPlayer.Character
-			if otherChar then
-				local otherHum = otherChar:FindFirstChildOfClass("Humanoid")
-				local otherRoot = otherChar:FindFirstChild("HumanoidRootPart")
-				if otherHum and otherRoot and otherHum.Health > 0 then
-					local dist = (otherRoot.Position - myRoot.Position).Magnitude
-					if dist < shortestDist then
-						shortestDist = dist
-						nearestRoot = otherRoot
-					end
-				end
-			end
-		end
-	end
-
-	return nearestRoot
-end
-
--- واجهة زر التشغيل والإيقاف
-local function createToggleGui()
-	local playerGui = player:WaitForChild("PlayerGui")
-	local oldGui = playerGui:FindFirstChild("AutoBombJitterGui")
-	if oldGui then
-		oldGui:Destroy()
-	end
-
-	local screenGui = Instance.new("ScreenGui")
-	screenGui.Name = "AutoBombJitterGui"
-	screenGui.ResetOnSpawn = false
-	screenGui.Parent = playerGui
-
-	toggleButton = Instance.new("TextButton")
-	toggleButton.Name = "ToggleButton"
-	toggleButton.Size = UDim2.new(0, 135, 0, 42)
-	toggleButton.Position = UDim2.new(0.5, -67, 0.14, 0)
-	toggleButton.BackgroundColor3 = Color3.fromRGB(25, 35, 65)
-	toggleButton.TextColor3 = Color3.fromRGB(255, 215, 90)
-	toggleButton.Font = Enum.Font.GothamBold
-	toggleButton.TextSize = 14
-	toggleButton.Text = "AUTO: OFF"
-	toggleButton.Active = true
-	toggleButton.Draggable = true
-	toggleButton.Parent = screenGui
-
-	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(0, 10)
-	corner.Parent = toggleButton
-
-	toggleButton.MouseButton1Click:Connect(function()
-		setEnabled(not CONFIG.Enabled)
-	end)
-end
-
--- إيقاف السكربت تلقائياً عند الموت أو اختفاء الشخصية
-local function hookCharacter(char)
-	setEnabled(false)
-	defaultWalkSpeed = nil
-
-	local humanoid = char:WaitForChild("Humanoid")
-	defaultWalkSpeed = humanoid.WalkSpeed
-
-	humanoid.Died:Connect(function()
-		setEnabled(false)
-	end)
-end
-
-if player.Character then
-	hookCharacter(player.Character)
-end
-
-player.CharacterAdded:Connect(function(newChar)
-	hookCharacter(newChar)
-end)
-
-createToggleGui()
-
--- الحلقة الرئيسية
-RunService.Heartbeat:Connect(function(dt)
-	if not CONFIG.Enabled then return end
-
-	local char, humanoid, root = getCharacterData()
-	if not char then
-		setEnabled(false)
-		return
-	end
-
-	elapsedTime += dt
-	humanoid.AutoRotate = false
-
-	-- هز الشخصية يمين ويسار وبكل الاتجاهات بسرعة متوسطة/سريعة ولكن مو مبالغ بيها
-	local yawWave = math.sin(elapsedTime * CONFIG.SpinSpeed) * 0.95 + math.cos(elapsedTime * (CONFIG.SpinSpeed * 1.65)) * 0.45
-	local pitchTilt = math.sin(elapsedTime * (CONFIG.SpinSpeed * 1.2)) * 0.08
-	local rollTilt = math.cos(elapsedTime * (CONFIG.SpinSpeed * 1.4)) * 0.09
-
-	local moveVec = Vector3.zero
-
-	-- إذا القنبلة عندك يتجه لأقرب لاعب
-	if hasBomb(char) then
-		local targetRoot = findNearestPlayer(root)
-		if targetRoot then
-			local toTarget = targetRoot.Position - root.Position
-			local flatDir = Vector3.new(toTarget.X, 0, toTarget.Z)
-
-			if flatDir.Magnitude > 1.5 then
-				local dirUnit = flatDir.Unit
-				local sideVec = Vector3.new(-dirUnit.Z, 0, dirUnit.X)
-				local zigZag = math.sin(elapsedTime * CONFIG.StrafePulseRate) * 0.35
-				moveVec = (dirUnit + sideVec * zigZag).Unit
-			end
-		end
-
-		if CONFIG.ChaseSpeedBoost > 0 and defaultWalkSpeed then
-			humanoid.WalkSpeed = defaultWalkSpeed + CONFIG.ChaseSpeedBoost
-		end
-	else
-		if defaultWalkSpeed and humanoid.WalkSpeed ~= defaultWalkSpeed then
-			humanoid.WalkSpeed = defaultWalkSpeed
-		end
-
-		-- تمايل خفيف بدون سحب الكاميرا أو إجبار حركة قوية إذا مو عندك القنبلة
-		local currentMove = humanoid.MoveDirection
-		if currentMove.Magnitude > 0.05 then
-			local rightVec = Vector3.new(-currentMove.Z, 0, currentMove.X)
-			local strafe = rightVec * (math.sin(elapsedTime * CONFIG.StrafePulseRate) * 0.25)
-			local combined = currentMove + strafe
-			if combined.Magnitude > 0 then
-				moveVec = combined.Unit
-			end
-		end
-	end
-
-	-- تطبيق الدوران والهز على موقع الشخصية مع الحفاظ على مكانها
-	local basePos = root.Position
-	local baseYaw = 0
-	if moveVec.Magnitude > 0.05 then
-		baseYaw = math.atan2(-moveVec.X, -moveVec.Z)
-		humanoid:Move(moveVec, false)
-	else
-		local _, currentY, _ = root.CFrame:ToOrientation()
-		baseYaw = currentY
-	end
-
-	root.CFrame = CFrame.new(basePos) * CFrame.Angles(0, baseYaw + yawWave, 0) * CFrame.Angles(pitchTilt, 0, rollTilt)
 end)
