@@ -7,16 +7,15 @@ local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
 
 local STATE = {
-	ShakeEnabled = false,
+	SpinEnabled = false,
 	ChaseBombEnabled = false,
 	IpadViewEnabled = false,
 	IpadFOV = 95,
-	ShakeSpeed = 11,
-	ShakeStrength = 0.65,
+	SpinSpeed = 8.5, -- سرعة Spin متوسطة ومستمرة (راديان/ثانية)
 	DefaultFOV = 70
 }
 
-local elapsed = 0
+local spinAngle = 0
 local deathConnection = nil
 local uiRefs = {}
 
@@ -58,8 +57,9 @@ local function applyCameraFOV()
 end
 
 local function resetAllStatesOnDeath()
-	STATE.ShakeEnabled = false
+	STATE.SpinEnabled = false
 	STATE.ChaseBombEnabled = false
+	spinAngle = 0
 
 	local _, hum = getCharacterData()
 	if hum then
@@ -227,9 +227,10 @@ local function buildUI()
 		return btn, text
 	end
 
-	local shakeBtn, shakeBaseText = makeToggle("اهتزاز الشخصية (R6)", 0, function()
-		STATE.ShakeEnabled = not STATE.ShakeEnabled
-		if not STATE.ShakeEnabled then
+	local spinBtn, spinBaseText = makeToggle("دوران Spin (R6)", 0, function()
+		STATE.SpinEnabled = not STATE.SpinEnabled
+		if not STATE.SpinEnabled then
+			spinAngle = 0
 			local _, hum = getCharacterData()
 			if hum then
 				hum.AutoRotate = not STATE.ChaseBombEnabled
@@ -243,7 +244,7 @@ local function buildUI()
 		if not STATE.ChaseBombEnabled then
 			local _, hum = getCharacterData()
 			if hum then
-				hum.AutoRotate = not STATE.ShakeEnabled
+				hum.AutoRotate = not STATE.SpinEnabled
 				hum:Move(Vector3.zero, false)
 			end
 		end
@@ -326,7 +327,7 @@ local function buildUI()
 			btn.Text = base .. (active and " : شغال" or " : مطفي")
 			btn.BackgroundColor3 = active and Color3.fromRGB(24, 115, 70) or Color3.fromRGB(36, 48, 86)
 		end
-		styleBtn(shakeBtn, shakeBaseText, STATE.ShakeEnabled)
+		styleBtn(spinBtn, spinBaseText, STATE.SpinEnabled)
 		styleBtn(chaseBtn, chaseBaseText, STATE.ChaseBombEnabled)
 		styleBtn(ipadBtn, ipadBaseText, STATE.IpadViewEnabled)
 
@@ -351,7 +352,7 @@ end)
 RunService.Heartbeat:Connect(function(dt)
 	local char, hum, root = getCharacterData()
 	if not char then
-		if STATE.ShakeEnabled or STATE.ChaseBombEnabled then
+		if STATE.SpinEnabled or STATE.ChaseBombEnabled then
 			resetAllStatesOnDeath()
 		end
 		return
@@ -361,9 +362,9 @@ RunService.Heartbeat:Connect(function(dt)
 		camera.FieldOfView = STATE.IpadFOV
 	end
 
-	local isMoving = hum.MoveDirection.Magnitude > 0.05
 	local chasingNow = false
 
+	-- التوجه نحو أقرب لاعب فقط عند امتلاك القنبلة
 	if STATE.ChaseBombEnabled and hasBomb(char) then
 		local targetRoot = getNearestPlayerRoot(root)
 		if targetRoot then
@@ -372,35 +373,20 @@ RunService.Heartbeat:Connect(function(dt)
 			local flatDir = Vector3.new(toTarget.X, 0, toTarget.Z)
 			if flatDir.Magnitude > 0.2 then
 				hum.AutoRotate = false
-				local lookYaw = math.atan2(-flatDir.X, -flatDir.Z)
-				local shakeYaw = STATE.ShakeEnabled and (math.sin(os.clock() * STATE.ShakeSpeed) * 0.45) or 0
-				root.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, lookYaw + shakeYaw, 0)
 				hum:Move(flatDir.Unit, false)
+				if not STATE.SpinEnabled then
+					local lookYaw = math.atan2(-flatDir.X, -flatDir.Z)
+					root.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, lookYaw, 0)
+				end
 			end
 		end
 	end
 
-	if STATE.ShakeEnabled then
-		elapsed += dt * STATE.ShakeSpeed
-
-		local yawOsc = math.sin(elapsed) * STATE.ShakeStrength
-		local pitchOsc = math.cos(elapsed * 1.35) * (STATE.ShakeStrength * 0.22)
-		local rollOsc = math.sin(elapsed * 1.7) * (STATE.ShakeStrength * 0.35)
-
-		if not chasingNow then
-			hum.AutoRotate = false
-			local baseYaw = isMoving and math.atan2(-hum.MoveDirection.X, -hum.MoveDirection.Z) or 0
-			root.CFrame = CFrame.new(root.Position) * CFrame.Angles(pitchOsc, baseYaw + yawOsc, rollOsc)
-		end
-
-		if isMoving and not chasingNow then
-			local rightVec = camera and camera.CFrame.RightVector or Vector3.new(1, 0, 0)
-			local strafeSide = rightVec * (math.sin(elapsed * 1.2) * 0.55)
-			local dir = (hum.MoveDirection + strafeSide)
-			if dir.Magnitude > 0 then
-				hum:Move(dir.Unit, false)
-			end
-		end
+	-- دوران Spin مستمر وسريع باعتدال (بدون اهتزاز وبدون ميلان وبدون شيء باليد)
+	if STATE.SpinEnabled then
+		hum.AutoRotate = false
+		spinAngle = (spinAngle + (dt * STATE.SpinSpeed)) % (math.pi * 2)
+		root.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, spinAngle, 0)
 	elseif not chasingNow then
 		if not hum.AutoRotate then
 			hum.AutoRotate = true
