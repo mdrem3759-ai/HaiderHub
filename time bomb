@@ -1,21 +1,17 @@
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
 local CoreGui = game:GetService("CoreGui")
 
 local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
 
 local STATE = {
-	SpinEnabled = false,
-	ChaseBombEnabled = false,
+	AutoBombEnabled = false, -- أوتو ماب تايم بومب (التوجه لأقرب لاعب عند امتلاك القنبلة)
 	IpadViewEnabled = false,
 	IpadFOV = 95,
-	SpinSpeed = 24,
 	DefaultFOV = 70
 }
 
-local spinAngle = 0
 local deathConnection = nil
 local uiRefs = {}
 
@@ -56,17 +52,17 @@ local function applyCameraFOV()
 	end
 end
 
-local function resetAllStatesOnDeath()
-	STATE.SpinEnabled = false
-	STATE.ChaseBombEnabled = false
-	spinAngle = 0
-
+local function stopAutoBombMovement()
 	local _, hum = getCharacterData()
 	if hum then
 		hum.AutoRotate = true
 		hum:Move(Vector3.zero, false)
 	end
+end
 
+local function resetOnDeath()
+	STATE.AutoBombEnabled = false
+	stopAutoBombMovement()
 	if uiRefs.updateButtons then
 		uiRefs.updateButtons()
 	end
@@ -82,7 +78,7 @@ local function bindCharacterLifecycle(char)
 	if hum then
 		hum.AutoRotate = true
 		deathConnection = hum.Died:Connect(function()
-			resetAllStatesOnDeath()
+			resetOnDeath()
 		end)
 	end
 
@@ -153,13 +149,13 @@ end
 
 local function buildUI()
 	local parentGui = getUiParent()
-	local existing = parentGui:FindFirstChild("HaiderSgarDeltaGui")
+	local existing = parentGui:FindFirstChild("HaiderSgarTimeBombGui")
 	if existing then
 		existing:Destroy()
 	end
 
 	local gui = Instance.new("ScreenGui")
-	gui.Name = "HaiderSgarDeltaGui"
+	gui.Name = "HaiderSgarTimeBombGui"
 	gui.ResetOnSpawn = false
 	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 	pcall(function()
@@ -170,192 +166,122 @@ local function buildUI()
 	end
 
 	local panelWidth = 340
-	local panelHeight = 365
+	local panelHeight = 205
 
 	local mainFrame = Instance.new("Frame")
 	mainFrame.Name = "MainPanel"
 	mainFrame.Size = UDim2.new(0, panelWidth, 0, panelHeight)
-	mainFrame.Position = UDim2.new(0.03, 0, 0.14, 0)
+	mainFrame.Position = UDim2.new(0.03, 0, 0.2, 0)
 	mainFrame.BackgroundColor3 = Color3.fromRGB(16, 22, 42)
 	mainFrame.BorderSizePixel = 0
 	mainFrame.Active = true
 	mainFrame.Draggable = true
 	mainFrame.Parent = gui
 
-	Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 16)
+	Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 14)
 
 	local stroke = Instance.new("UIStroke")
 	stroke.Color = Color3.fromRGB(235, 190, 75)
-	stroke.Thickness = 2.2
+	stroke.Thickness = 2
 	stroke.Parent = mainFrame
 
 	local titleLabel = Instance.new("TextLabel")
-	titleLabel.Size = UDim2.new(1, -56, 0, 44)
-	titleLabel.Position = UDim2.new(0, 14, 0, 6)
+	titleLabel.Size = UDim2.new(1, -48, 0, 36)
+	titleLabel.Position = UDim2.new(0, 12, 0, 4)
 	titleLabel.BackgroundTransparency = 1
 	titleLabel.Text = "حيدر صگاركم"
 	titleLabel.TextColor3 = Color3.fromRGB(255, 215, 95)
 	titleLabel.Font = Enum.Font.GothamBold
-	titleLabel.TextSize = 21
+	titleLabel.TextSize = 18
 	titleLabel.TextXAlignment = Enum.TextXAlignment.Right
 	titleLabel.Parent = mainFrame
 
 	local minBtn = Instance.new("TextButton")
-	minBtn.Size = UDim2.new(0, 38, 0, 38)
-	minBtn.Position = UDim2.new(1, -46, 0, 9)
+	minBtn.Size = UDim2.new(0, 32, 0, 32)
+	minBtn.Position = UDim2.new(1, -38, 0, 6)
 	minBtn.BackgroundColor3 = Color3.fromRGB(30, 40, 72)
 	minBtn.Text = "-"
 	minBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 	minBtn.Font = Enum.Font.GothamBold
-	minBtn.TextSize = 22
+	minBtn.TextSize = 18
 	minBtn.Parent = mainFrame
-	Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 9)
+	Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 8)
 
 	local contentFrame = Instance.new("Frame")
-	contentFrame.Size = UDim2.new(1, -24, 1, -60)
-	contentFrame.Position = UDim2.new(0, 12, 0, 54)
+	contentFrame.Size = UDim2.new(1, -24, 1, -48)
+	contentFrame.Position = UDim2.new(0, 12, 0, 42)
 	contentFrame.BackgroundTransparency = 1
 	contentFrame.Parent = mainFrame
 
-	local function makeToggle(text, yPos, onClick)
-		local btn = Instance.new("TextButton")
-		btn.Size = UDim2.new(1, 0, 0, 48)
-		btn.Position = UDim2.new(0, 0, 0, yPos)
-		btn.Font = Enum.Font.GothamBold
-		btn.TextSize = 15
-		btn.TextColor3 = Color3.fromRGB(255, 255, 255)
-		btn.Parent = contentFrame
-		Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 11)
-		btn.MouseButton1Click:Connect(onClick)
-		return btn, text
-	end
+	local autoBtn = Instance.new("TextButton")
+	autoBtn.Size = UDim2.new(1, 0, 0, 44)
+	autoBtn.Position = UDim2.new(0, 0, 0, 0)
+	autoBtn.Font = Enum.Font.GothamBold
+	autoBtn.TextSize = 14
+	autoBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	autoBtn.Parent = contentFrame
+	Instance.new("UICorner", autoBtn).CornerRadius = UDim.new(0, 10)
 
-	local spinBtn, spinBaseText = makeToggle("دوران Spin قوي (R6)", 0, function()
-		STATE.SpinEnabled = not STATE.SpinEnabled
-		if not STATE.SpinEnabled then
-			spinAngle = 0
-			local _, hum = getCharacterData()
-			if hum then
-				hum.AutoRotate = not STATE.ChaseBombEnabled
-			end
+	local ipadRow = Instance.new("Frame")
+	ipadRow.Size = UDim2.new(1, 0, 0, 44)
+	ipadRow.Position = UDim2.new(0, 0, 0, 54)
+	ipadRow.BackgroundTransparency = 1
+	ipadRow.Parent = contentFrame
+
+	local ipadBtn = Instance.new("TextButton")
+	ipadBtn.Size = UDim2.new(0.64, -6, 1, 0)
+	ipadBtn.Position = UDim2.new(0, 0, 0, 0)
+	ipadBtn.Font = Enum.Font.GothamBold
+	ipadBtn.TextSize = 13
+	ipadBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	ipadBtn.Parent = ipadRow
+	Instance.new("UICorner", ipadBtn).CornerRadius = UDim.new(0, 10)
+
+	local fovInput = Instance.new("TextBox")
+	fovInput.Size = UDim2.new(0.36, 0, 1, 0)
+	fovInput.Position = UDim2.new(0.64, 0, 0, 0)
+	fovInput.BackgroundColor3 = Color3.fromRGB(28, 38, 70)
+	fovInput.TextColor3 = Color3.fromRGB(255, 215, 95)
+	fovInput.Font = Enum.Font.GothamBold
+	fovInput.TextSize = 14
+	fovInput.ClearTextOnFocus = false
+	fovInput.Text = tostring(STATE.IpadFOV)
+	fovInput.Parent = ipadRow
+	Instance.new("UICorner", fovInput).CornerRadius = UDim.new(0, 10)
+
+	local hintLabel = Instance.new("TextLabel")
+	hintLabel.Size = UDim2.new(1, 0, 0, 26)
+	hintLabel.Position = UDim2.new(0, 0, 0, 106)
+	hintLabel.BackgroundTransparency = 1
+	hintLabel.TextColor3 = Color3.fromRGB(205, 218, 245)
+	hintLabel.Font = Enum.Font.Gotham
+	hintLabel.TextSize = 12
+	hintLabel.TextXAlignment = Enum.TextXAlignment.Right
+	hintLabel.Text = "اكتب رقم حجم شاشة الأيباد (70 - 120) واضغط إنتر"
+	hintLabel.Parent = contentFrame
+
+	autoBtn.MouseButton1Click:Connect(function()
+		STATE.AutoBombEnabled = not STATE.AutoBombEnabled
+		if not STATE.AutoBombEnabled then
+			stopAutoBombMovement()
 		end
 		uiRefs.updateButtons()
 	end)
 
-	local speedRow = Instance.new("Frame")
-	speedRow.Size = UDim2.new(1, 0, 0, 42)
-	speedRow.Position = UDim2.new(0, 0, 0, 56)
-	speedRow.BackgroundColor3 = Color3.fromRGB(24, 34, 64)
-	speedRow.Parent = contentFrame
-	Instance.new("UICorner", speedRow).CornerRadius = UDim.new(0, 10)
-
-	local speedLabel = Instance.new("TextLabel")
-	speedLabel.Size = UDim2.new(0.56, -10, 1, 0)
-	speedLabel.Position = UDim2.new(0.44, 0, 0, 0)
-	speedLabel.BackgroundTransparency = 1
-	speedLabel.Text = "رقم سرعة الـ Spin:"
-	speedLabel.TextColor3 = Color3.fromRGB(255, 225, 130)
-	speedLabel.Font = Enum.Font.GothamBold
-	speedLabel.TextSize = 14
-	speedLabel.TextXAlignment = Enum.TextXAlignment.Right
-	speedLabel.Parent = speedRow
-
-	local speedInput = Instance.new("TextBox")
-	speedInput.Size = UDim2.new(0.4, 0, 0, 32)
-	speedInput.Position = UDim2.new(0.03, 0, 0, 5)
-	speedInput.BackgroundColor3 = Color3.fromRGB(14, 20, 38)
-	speedInput.TextColor3 = Color3.fromRGB(255, 255, 255)
-	speedInput.PlaceholderText = "24"
-	speedInput.Text = tostring(STATE.SpinSpeed)
-	speedInput.Font = Enum.Font.GothamBold
-	speedInput.TextSize = 15
-	speedInput.ClearTextOnFocus = false
-	speedInput.Parent = speedRow
-	Instance.new("UICorner", speedInput).CornerRadius = UDim.new(0, 8)
-
-	local function applyTypedSpinSpeed()
-		local cleaned = string.match(speedInput.Text or "", "%-?%d+%.?%d*")
-		local num = tonumber(cleaned)
-		if num then
-			STATE.SpinSpeed = math.clamp(num, 1, 120)
-		end
-		speedInput.Text = tostring(STATE.SpinSpeed)
-	end
-
-	speedInput.FocusLost:Connect(applyTypedSpinSpeed)
-
-	local chaseBtn, chaseBaseText = makeToggle("ملاحقة أقرب لاعب بالقنبلة", 108, function()
-		STATE.ChaseBombEnabled = not STATE.ChaseBombEnabled
-		if not STATE.ChaseBombEnabled then
-			local _, hum = getCharacterData()
-			if hum then
-				hum.AutoRotate = not STATE.SpinEnabled
-				hum:Move(Vector3.zero, false)
-			end
-		end
-		uiRefs.updateButtons()
-	end)
-
-	local ipadBtn, ipadBaseText = makeToggle("شاشة الأيباد", 164, function()
+	ipadBtn.MouseButton1Click:Connect(function()
 		STATE.IpadViewEnabled = not STATE.IpadViewEnabled
 		applyCameraFOV()
 		uiRefs.updateButtons()
 	end)
 
-	local fovLabel = Instance.new("TextLabel")
-	fovLabel.Size = UDim2.new(1, 0, 0, 24)
-	fovLabel.Position = UDim2.new(0, 0, 0, 220)
-	fovLabel.BackgroundTransparency = 1
-	fovLabel.TextColor3 = Color3.fromRGB(220, 230, 255)
-	fovLabel.Font = Enum.Font.Gotham
-	fovLabel.TextSize = 14
-	fovLabel.TextXAlignment = Enum.TextXAlignment.Right
-	fovLabel.Parent = contentFrame
-
-	local sliderTrack = Instance.new("Frame")
-	sliderTrack.Size = UDim2.new(1, 0, 0, 24)
-	sliderTrack.Position = UDim2.new(0, 0, 0, 248)
-	sliderTrack.BackgroundColor3 = Color3.fromRGB(32, 44, 80)
-	sliderTrack.Parent = contentFrame
-	Instance.new("UICorner", sliderTrack).CornerRadius = UDim.new(0, 8)
-
-	local sliderFill = Instance.new("Frame")
-	sliderFill.Size = UDim2.new((STATE.IpadFOV - 70) / 50, 0, 1, 0)
-	sliderFill.BackgroundColor3 = Color3.fromRGB(235, 190, 75)
-	sliderFill.Parent = sliderTrack
-	Instance.new("UICorner", sliderFill).CornerRadius = UDim.new(0, 8)
-
-	local draggingSlider = false
-
-	local function updateSliderFromX(inputX)
-		local absPos = sliderTrack.AbsolutePosition.X
-		local absSize = sliderTrack.AbsoluteSize.X
-		if absSize <= 0 then return end
-		local ratio = math.clamp((inputX - absPos) / absSize, 0, 1)
-		STATE.IpadFOV = math.floor(70 + (ratio * 50))
-		sliderFill.Size = UDim2.new(ratio, 0, 1, 0)
-		fovLabel.Text = "حجم شاشة الأيباد: " .. tostring(STATE.IpadFOV)
+	fovInput.FocusLost:Connect(function()
+		local num = tonumber(fovInput.Text)
+		if num then
+			STATE.IpadFOV = math.clamp(math.floor(num), 70, 120)
+		end
+		fovInput.Text = tostring(STATE.IpadFOV)
 		if STATE.IpadViewEnabled then
 			applyCameraFOV()
-		end
-	end
-
-	sliderTrack.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			draggingSlider = true
-			updateSliderFromX(input.Position.X)
-		end
-	end)
-
-	UserInputService.InputChanged:Connect(function(input)
-		if draggingSlider and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-			updateSliderFromX(input.Position.X)
-		end
-	end)
-
-	UserInputService.InputEnded:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			draggingSlider = false
 		end
 	end)
 
@@ -363,26 +289,18 @@ local function buildUI()
 	minBtn.MouseButton1Click:Connect(function()
 		minimized = not minimized
 		contentFrame.Visible = not minimized
-		mainFrame.Size = minimized and UDim2.new(0, panelWidth, 0, 54) or UDim2.new(0, panelWidth, 0, panelHeight)
+		mainFrame.Size = minimized and UDim2.new(0, panelWidth, 0, 44) or UDim2.new(0, panelWidth, 0, panelHeight)
 		minBtn.Text = minimized and "+" or "-"
 	end)
 
 	uiRefs.updateButtons = function()
-		local function styleBtn(btn, base, active)
-			btn.Text = base .. (active and " : شغال" or " : مطفي")
-			btn.BackgroundColor3 = active and Color3.fromRGB(24, 115, 70) or Color3.fromRGB(36, 48, 86)
-		end
-		styleBtn(spinBtn, spinBaseText, STATE.SpinEnabled)
-		styleBtn(chaseBtn, chaseBaseText, STATE.ChaseBombEnabled)
-		styleBtn(ipadBtn, ipadBaseText, STATE.IpadViewEnabled)
+		autoBtn.Text = "أوتو تايم بومب (أقرب لاعب) : " .. (STATE.AutoBombEnabled and "شغال" or "مطفي")
+		autoBtn.BackgroundColor3 = STATE.AutoBombEnabled and Color3.fromRGB(24, 115, 70) or Color3.fromRGB(36, 48, 86)
 
-		if not speedInput:IsFocused() then
-			speedInput.Text = tostring(STATE.SpinSpeed)
-		end
+		ipadBtn.Text = "شاشة الأيباد : " .. (STATE.IpadViewEnabled and "شغال" or "مطفي")
+		ipadBtn.BackgroundColor3 = STATE.IpadViewEnabled and Color3.fromRGB(24, 115, 70) or Color3.fromRGB(36, 48, 86)
 
-		local ratio = math.clamp((STATE.IpadFOV - 70) / 50, 0, 1)
-		sliderFill.Size = UDim2.new(ratio, 0, 1, 0)
-		fovLabel.Text = "حجم شاشة الأيباد: " .. tostring(STATE.IpadFOV)
+		fovInput.Text = tostring(STATE.IpadFOV)
 	end
 
 	uiRefs.updateButtons()
@@ -394,15 +312,15 @@ if player.Character then
 end
 
 player.CharacterAdded:Connect(function(newChar)
-	resetAllStatesOnDeath()
+	resetOnDeath()
 	bindCharacterLifecycle(newChar)
 end)
 
-RunService.Heartbeat:Connect(function(dt)
+RunService.Heartbeat:Connect(function()
 	local char, hum, root = getCharacterData()
 	if not char then
-		if STATE.SpinEnabled or STATE.ChaseBombEnabled then
-			resetAllStatesOnDeath()
+		if STATE.AutoBombEnabled then
+			resetOnDeath()
 		end
 		return
 	end
@@ -411,32 +329,17 @@ RunService.Heartbeat:Connect(function(dt)
 		camera.FieldOfView = STATE.IpadFOV
 	end
 
-	local chasingNow = false
-
-	if STATE.ChaseBombEnabled and hasBomb(char) then
+	if STATE.AutoBombEnabled and hasBomb(char) then
 		local targetRoot = getNearestPlayerRoot(root)
 		if targetRoot then
-			chasingNow = true
 			local toTarget = targetRoot.Position - root.Position
 			local flatDir = Vector3.new(toTarget.X, 0, toTarget.Z)
 			if flatDir.Magnitude > 0.2 then
-				hum.AutoRotate = false
+				hum.AutoRotate = true
 				hum:Move(flatDir.Unit, false)
-				if not STATE.SpinEnabled then
-					local lookYaw = math.atan2(-flatDir.X, -flatDir.Z)
-					root.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, lookYaw, 0)
-				end
 			end
 		end
-	end
-
-	if STATE.SpinEnabled then
-		hum.AutoRotate = false
-		spinAngle = (spinAngle + (dt * STATE.SpinSpeed)) % (math.pi * 2)
-		root.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, spinAngle, 0)
-	elseif not chasingNow then
-		if not hum.AutoRotate then
-			hum.AutoRotate = true
-		end
+	else
+		stopAutoBombMovement()
 	end
 end)
