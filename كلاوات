@@ -1,0 +1,281 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+
+local player = Players.LocalPlayer
+
+local CONFIG = {
+	SpinSpeed = 24,
+	SwingAngle = 0.42,
+	ForwardTilt = 0.25
+}
+
+local enabled = false
+local swingClock = 0
+local deathConnection = nil
+local savedRightShoulderC0 = nil
+local lastRightShoulder = nil
+local updateButtonVisual = nil
+
+local function getUiParent()
+	local ok, result = pcall(function()
+		if gethui then
+			return gethui()
+		end
+		return CoreGui
+	end)
+	if ok and result then
+		return result
+	end
+	return player:WaitForChild("PlayerGui")
+end
+
+local function getAliveCharacter(char)
+	local targetChar = char or player.Character
+	if not targetChar then return nil end
+	local hum = targetChar:FindFirstChildOfClass("Humanoid")
+	local root = targetChar:FindFirstChild("HumanoidRootPart")
+	if not hum or not root or hum.Health <= 0 then
+		return nil
+	end
+	return targetChar, hum, root
+end
+
+local function getRightShoulder(char)
+	if not char then return nil end
+	local torso = char:FindFirstChild("Torso")
+	if not torso then return nil end
+	local shoulder = torso:FindFirstChild("Right Shoulder")
+	if shoulder and shoulder:IsA("Motor6D") then
+		return shoulder
+	end
+	return nil
+end
+
+local function restoreRightArm(char)
+	local targetChar = char or player.Character
+	local shoulder = getRightShoulder(targetChar)
+	if shoulder and savedRightShoulderC0 and shoulder == lastRightShoulder then
+		shoulder.C0 = savedRightShoulderC0
+	end
+	savedRightShoulderC0 = nil
+	lastRightShoulder = nil
+	swingClock = 0
+end
+
+local function hasBomb(char)
+	if not char then return false end
+
+	for _, item in ipairs(char:GetChildren()) do
+		if item:IsA("Tool") then
+			local n = string.lower(item.Name)
+			if string.find(n, "bomb") or string.find(n, "قنبلة") or string.find(n, "time") then
+				return true
+			end
+		end
+	end
+
+	local backpack = player:FindFirstChild("Backpack")
+	if backpack then
+		for _, item in ipairs(backpack:GetChildren()) do
+			if item:IsA("Tool") then
+				local n = string.lower(item.Name)
+				if string.find(n, "bomb") or string.find(n, "قنبلة") or string.find(n, "time") then
+					return true
+				end
+			end
+		end
+	end
+
+	if char:GetAttribute("HasBomb") == true or char:GetAttribute("Bomb") == true then
+		return true
+	end
+
+	for _, obj in ipairs(char:GetDescendants()) do
+		local n = string.lower(obj.Name)
+		if string.find(n, "bomb") or string.find(n, "قنبلة") then
+			if obj:IsA("BoolValue") and obj.Value == true then
+				return true
+			elseif obj:IsA("BasePart") or obj:IsA("BillboardGui") or obj:IsA("PointLight") or obj:IsA("ParticleEmitter") then
+				return true
+			end
+		end
+	end
+
+	return false
+end
+
+local function stopOnDeath()
+	enabled = false
+	restoreRightArm()
+	if updateButtonVisual then
+		updateButtonVisual()
+	end
+end
+
+local function bindCharacter(char)
+	if deathConnection then
+		deathConnection:Disconnect()
+		deathConnection = nil
+	end
+	restoreRightArm(char)
+	local hum = char:WaitForChild("Humanoid", 10)
+	if hum then
+		deathConnection = hum.Died:Connect(function()
+			stopOnDeath()
+		end)
+	end
+end
+
+local function makeDraggable(frame, onTap)
+	local dragging = false
+	local moved = false
+	local dragStart = Vector2.zero
+	local startPos = frame.Position
+
+	frame.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			moved = false
+			dragStart = Vector2.new(input.Position.X, input.Position.Y)
+			startPos = frame.Position
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStart
+			if delta.Magnitude > 6 then
+				moved = true
+			end
+			if moved then
+				frame.Position = UDim2.new(
+					startPos.X.Scale,
+					startPos.X.Offset + delta.X,
+					startPos.Y.Scale,
+					startPos.Y.Offset + delta.Y
+				)
+			end
+		end
+	end)
+
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			if dragging and not moved and onTap then
+				onTap()
+			end
+			dragging = false
+		end
+	end)
+end
+
+local function buildSingleButtonUI()
+	local parentGui = getUiParent()
+	local existing = parentGui:FindFirstChild("HaiderSgarSingleBtnGui")
+	if existing then
+		existing:Destroy()
+	end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "HaiderSgarSingleBtnGui"
+	gui.ResetOnSpawn = false
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	pcall(function()
+		gui.Parent = parentGui
+	end)
+	if not gui.Parent then
+		gui.Parent = player:WaitForChild("PlayerGui")
+	end
+
+	local holder = Instance.new("Frame")
+	holder.Name = "RightFloatingButton"
+	holder.Size = UDim2.new(0, 128, 0, 74)
+	holder.Position = UDim2.new(1, -142, 0.42, 0)
+	holder.BackgroundColor3 = Color3.fromRGB(28, 38, 72)
+	holder.BorderSizePixel = 0
+	holder.Active = true
+	holder.Parent = gui
+
+	Instance.new("UICorner", holder).CornerRadius = UDim.new(0, 14)
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Color3.fromRGB(235, 190, 75)
+	stroke.Thickness = 2
+	stroke.Parent = holder
+
+	local brandLabel = Instance.new("TextLabel")
+	brandLabel.Size = UDim2.new(1, -8, 0, 22)
+	brandLabel.Position = UDim2.new(0, 4, 0, 4)
+	brandLabel.BackgroundTransparency = 1
+	brandLabel.Text = "حيدر صگاركم"
+	brandLabel.TextColor3 = Color3.fromRGB(255, 215, 95)
+	brandLabel.Font = Enum.Font.GothamBold
+	brandLabel.TextSize = 12
+	brandLabel.Parent = holder
+
+	local statusLabel = Instance.new("TextLabel")
+	statusLabel.Size = UDim2.new(1, -8, 0, 38)
+	statusLabel.Position = UDim2.new(0, 4, 0, 28)
+	statusLabel.BackgroundTransparency = 1
+	statusLabel.Text = "هز اليد : مطفي"
+	statusLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+	statusLabel.Font = Enum.Font.GothamBold
+	statusLabel.TextSize = 14
+	statusLabel.Parent = holder
+
+	updateButtonVisual = function()
+		if enabled then
+			holder.BackgroundColor3 = Color3.fromRGB(24, 115, 70)
+			statusLabel.Text = "هز اليد : شغال"
+		else
+			holder.BackgroundColor3 = Color3.fromRGB(28, 38, 72)
+			statusLabel.Text = "هز اليد : مطفي"
+		end
+	end
+
+	makeDraggable(holder, function()
+		enabled = not enabled
+		if not enabled then
+			restoreRightArm()
+		end
+		updateButtonVisual()
+	end)
+
+	updateButtonVisual()
+end
+
+buildSingleButtonUI()
+if player.Character then
+	bindCharacter(player.Character)
+end
+
+player.CharacterAdded:Connect(function(newChar)
+	stopOnDeath()
+	bindCharacter(newChar)
+end)
+
+RunService.Heartbeat:Connect(function(dt)
+	local char = getAliveCharacter()
+	if not char then
+		if enabled then
+			stopOnDeath()
+		end
+		return
+	end
+
+	local holdingBomb = hasBomb(char)
+	local rightShoulder = getRightShoulder(char)
+
+	if enabled and holdingBomb and rightShoulder then
+		if not savedRightShoulderC0 or lastRightShoulder ~= rightShoulder then
+			savedRightShoulderC0 = rightShoulder.C0
+			lastRightShoulder = rightShoulder
+		end
+		swingClock += dt * CONFIG.SpinSpeed
+		local sideSwing = math.sin(swingClock) * CONFIG.SwingAngle
+		rightShoulder.C0 = savedRightShoulderC0 * CFrame.Angles(CONFIG.ForwardTilt, sideSwing * 0.5, sideSwing)
+	else
+		restoreRightArm(char)
+	end
+end)
