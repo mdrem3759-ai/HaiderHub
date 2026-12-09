@@ -4,18 +4,17 @@ local UserInputService = game:GetService("UserInputService")
 local CoreGui = game:GetService("CoreGui")
 
 local player = Players.LocalPlayer
+local camera = workspace.CurrentCamera
 
 local CONFIG = {
 	SpinSpeed = 24,
-	SwingAngle = 0.42,
-	ForwardTilt = 0.25
+	StrafeSwingAngle = 0.55,
+	AimOffsetYaw = 0
 }
 
 local enabled = false
 local swingClock = 0
 local deathConnection = nil
-local savedRightShoulderC0 = nil
-local lastRightShoulder = nil
 local updateButtonVisual = nil
 
 local function getUiParent()
@@ -40,28 +39,6 @@ local function getAliveCharacter(char)
 		return nil
 	end
 	return targetChar, hum, root
-end
-
-local function getRightShoulder(char)
-	if not char then return nil end
-	local torso = char:FindFirstChild("Torso")
-	if not torso then return nil end
-	local shoulder = torso:FindFirstChild("Right Shoulder")
-	if shoulder and shoulder:IsA("Motor6D") then
-		return shoulder
-	end
-	return nil
-end
-
-local function restoreRightArm(char)
-	local targetChar = char or player.Character
-	local shoulder = getRightShoulder(targetChar)
-	if shoulder and savedRightShoulderC0 and shoulder == lastRightShoulder then
-		shoulder.C0 = savedRightShoulderC0
-	end
-	savedRightShoulderC0 = nil
-	lastRightShoulder = nil
-	swingClock = 0
 end
 
 local function hasBomb(char)
@@ -108,7 +85,11 @@ end
 
 local function stopOnDeath()
 	enabled = false
-	restoreRightArm()
+	swingClock = 0
+	local _, hum = getAliveCharacter()
+	if hum then
+		hum.AutoRotate = true
+	end
 	if updateButtonVisual then
 		updateButtonVisual()
 	end
@@ -119,9 +100,10 @@ local function bindCharacter(char)
 		deathConnection:Disconnect()
 		deathConnection = nil
 	end
-	restoreRightArm(char)
+	swingClock = 0
 	local hum = char:WaitForChild("Humanoid", 10)
 	if hum then
+		hum.AutoRotate = true
 		deathConnection = hum.Died:Connect(function()
 			stopOnDeath()
 		end)
@@ -218,7 +200,7 @@ local function buildSingleButtonUI()
 	statusLabel.Size = UDim2.new(1, -8, 0, 38)
 	statusLabel.Position = UDim2.new(0, 4, 0, 28)
 	statusLabel.BackgroundTransparency = 1
-	statusLabel.Text = "هز اليد : مطفي"
+	statusLabel.Text = "قفل الهز : مطفي"
 	statusLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
 	statusLabel.Font = Enum.Font.GothamBold
 	statusLabel.TextSize = 14
@@ -227,17 +209,21 @@ local function buildSingleButtonUI()
 	updateButtonVisual = function()
 		if enabled then
 			holder.BackgroundColor3 = Color3.fromRGB(24, 115, 70)
-			statusLabel.Text = "هز اليد : شغال"
+			statusLabel.Text = "قفل الهز : شغال"
 		else
 			holder.BackgroundColor3 = Color3.fromRGB(28, 38, 72)
-			statusLabel.Text = "هز اليد : مطفي"
+			statusLabel.Text = "قفل الهز : مطفي"
 		end
 	end
 
 	makeDraggable(holder, function()
 		enabled = not enabled
 		if not enabled then
-			restoreRightArm()
+			swingClock = 0
+			local _, hum = getAliveCharacter()
+			if hum then
+				hum.AutoRotate = true
+			end
 		end
 		updateButtonVisual()
 	end)
@@ -256,7 +242,7 @@ player.CharacterAdded:Connect(function(newChar)
 end)
 
 RunService.Heartbeat:Connect(function(dt)
-	local char = getAliveCharacter()
+	local char, hum, root = getAliveCharacter()
 	if not char then
 		if enabled then
 			stopOnDeath()
@@ -265,17 +251,27 @@ RunService.Heartbeat:Connect(function(dt)
 	end
 
 	local holdingBomb = hasBomb(char)
-	local rightShoulder = getRightShoulder(char)
 
-	if enabled and holdingBomb and rightShoulder then
-		if not savedRightShoulderC0 or lastRightShoulder ~= rightShoulder then
-			savedRightShoulderC0 = rightShoulder.C0
-			lastRightShoulder = rightShoulder
-		end
+	if enabled and holdingBomb then
+		hum.AutoRotate = false
 		swingClock += dt * CONFIG.SpinSpeed
-		local sideSwing = math.sin(swingClock) * CONFIG.SwingAngle
-		rightShoulder.C0 = savedRightShoulderC0 * CFrame.Angles(CONFIG.ForwardTilt, sideSwing * 0.5, sideSwing)
+
+		local cam = workspace.CurrentCamera
+		local baseYaw = 0
+		if cam then
+			local look = cam.CFrame.LookVector
+			baseYaw = math.atan2(-look.X, -look.Z)
+		else
+			local _, yRot = root.CFrame:ToEulerAnglesYXZ()
+			baseYaw = yRot
+		end
+
+		local yawSwing = math.sin(swingClock) * CONFIG.StrafeSwingAngle
+		root.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, baseYaw + CONFIG.AimOffsetYaw + yawSwing, 0)
 	else
-		restoreRightArm(char)
+		swingClock = 0
+		if not hum.AutoRotate then
+			hum.AutoRotate = true
+		end
 	end
 end)
