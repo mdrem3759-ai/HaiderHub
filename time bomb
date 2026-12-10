@@ -38,11 +38,12 @@ local STATE = {
 	IpadFOV = 95,
 	DefaultFOV = 70,
 	MaxBombTimer = 5,
+	MaxSpinBombTimer = 3,
 	CameraPullBack = 16.5,
 	CameraLift = 6.2,
 	FrontSpinEnabled = false,
-	SpinSpeed = 8,
-	MaxFrontSwingDeg = 42, -- أقصى انحراف يمين/يسار حول الأمام (لا يلف للخلف)
+	SpinSpeed = 24,
+	MaxFrontSwingDeg = 42,
 	SelectedKillEffect = "None",
 	KillEffectIndex = 1
 }
@@ -53,10 +54,12 @@ local cachedNavDir = nil
 local cachedNavUntil = 0
 local cachedClimbPoint = nil
 local cachedClimbUntil = 0
+local cachedDescentPoint = nil
+local cachedDescentUntil = 0
 
 local spinPhase = 0
 local baseForwardLook = nil
-local trackedBombHolders = {} -- [Player] = { lastPos = Vector3, hadBomb = bool, lastSeen = number }
+local trackedBombHolders = {}
 
 local function getUiParent()
 	local ok, result = pcall(function()
@@ -311,7 +314,6 @@ local function otherPlayerHasBomb(otherPlayer, otherChar)
 	return false
 end
 
--- مراقبة اللاعبين الذين يحملون القنبلة لإظهار تأثير القتل عند انفجار القنبلة/إقصائهم
 local function updateBombKillEffects()
 	if STATE.SelectedKillEffect == "None" then return end
 
@@ -407,6 +409,16 @@ local function isBombTimeFiveOrLess(char)
 	return true
 end
 
+local function canTriggerSpinNow(char)
+	if not STATE.FrontSpinEnabled or not char then return false end
+	if not hasBombInHand(char) then return false end
+	local remaining = getBombRemainingSeconds(char)
+	if remaining ~= nil then
+		return remaining <= STATE.MaxSpinBombTimer and remaining > 0
+	end
+	return false
+end
+
 local function getNearestValidTargetRoot(myRoot)
 	local nearestRoot = nil
 	local shortestDist = math.huge
@@ -430,7 +442,7 @@ local function getNearestValidTargetRoot(myRoot)
 end
 
 local function isOpenAreaToTarget(char, root, targetRoot)
-	local heightDiff = targetRoot.Position.Y - root.Position.Y
+	local heightDiff = math.abs(targetRoot.Position.Y - root.Position.Y)
 	if heightDiff > 2.5 then
 		return false
 	end
@@ -474,6 +486,61 @@ local function isTargetAboveWithBarrier(char, root, targetRoot)
 
 	local aboveHit = workspace:Raycast(root.Position + Vector3.new(0, 2.0, 0), Vector3.new(0, math.min(heightDiff, 10.0), 0), rayParams)
 	return aboveHit ~= nil
+end
+
+local function isTargetBelowFromHighGround(root, targetRoot)
+	return (root.Position.Y - targetRoot.Position.Y) > 3.0
+end
+
+-- البحث عن منطقة مفتوحة للنزول نحو الأرض/مستوى الهدف عندما تكون أنت أعلى منه
+local function findOpenDescentSpot(char, root, targetRoot)
+	local now = os.clock()
+	if cachedDescentPoint and now < cachedDescentUntil then
+		return cachedDescentPoint
+	end
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	rayParams.FilterDescendantsInstances = { char, targetRoot.Parent }
+
+	local bestSpot = nil
+	local bestScore = -math.huge
+
+	for dist = 3, 18, 3 do
+		for i = -5, 5 do
+			local ang = i * 0.32
+			local toTarget = Vector3.new(targetRoot.Position.X - root.Position.X, 0, targetRoot.Position.Z - root.Position.Z)
+			local baseDir = toTarget.Magnitude > 0.1 and toTarget.Unit or Vector3.new(0, 0, -1)
+			local probeDir = (CFrame.Angles(0, ang, 0) * baseDir).Unit
+			local candPos = root.Position + (probeDir * dist)
+
+			-- فحص أن المسار للوصول لحافة/منطقة النزول مفتوح بدون جدار
+			local pathClear = workspace:Raycast(root.Position + Vector3.new(0, 1.0, 0), probeDir * dist, rayParams) == nil
+			-- فحص أن السماء/المنطقة فوق نقطة النزول مفتوحة (لا يوجد سقف يمنع النزول)
+			local openAbove = workspace:Raycast(candPos + Vector3.new(0, 0.5, 0), Vector3.new(0, 8.0, 0), rayParams) == nil
+			-- فحص وجود أرضية تحت منطقة النزول قريبة من مستوى الهدف أو الأرض
+			local dropRay = workspace:Raycast(candPos, Vector3.new(0, -25.0, 0), rayParams)
+
+			if pathClear and openAbove and dropRay then
+				local landY = dropRay.Position.Y
+				local nearTargetHeight = math.abs(landY - targetRoot.Position.Y) <= 5.5
+				local hasDrop = (root.Position.Y - landY) >= 2.5
+
+				if hasDrop and nearTargetHeight then
+					local distToTarget = (Vector3.new(targetRoot.Position.X, targetRoot.Position.Y, targetRoot.Position.Z) - dropRay.Position).Magnitude
+					local score = (120 - distToTarget) - (dist * 1.2)
+					if score > bestScore then
+						bestScore = score
+						bestSpot = candPos
+					end
+				end
+			end
+		end
+	end
+
+	cachedDescentPoint = bestSpot
+	cachedDescentUntil = now + 0.25
+	return bestSpot
 end
 
 local function findClimbSpotForTarget(char, root, targetRoot)
@@ -536,10 +603,17 @@ local function findOpenNavigationDirection(char, root, targetRoot)
 	end
 
 	local goalPos = targetRoot.Position
+	local belowFromHigh = isTargetBelowFromHighGround(root, targetRoot)
+
 	if isTargetAboveWithBarrier(char, root, targetRoot) then
 		local climbSpot = findClimbSpotForTarget(char, root, targetRoot)
 		if climbSpot then
 			goalPos = climbSpot
+		end
+	elseif belowFromHigh then
+		local descentSpot = findOpenDescentSpot(char, root, targetRoot)
+		if descentSpot then
+			goalPos = descentSpot
 		end
 	end
 
@@ -566,7 +640,7 @@ local function findOpenNavigationDirection(char, root, targetRoot)
 		local overheadHit = workspace:Raycast(root.Position + Vector3.new(0, 2.4, 0), candDir * 5.0, rayParams)
 
 		local forwardProbe = root.Position + (candDir * 4.5) + Vector3.new(0, 1.0, 0)
-		local floorHit = workspace:Raycast(forwardProbe, Vector3.new(0, -6.5, 0), rayParams)
+		local floorHit = workspace:Raycast(forwardProbe, Vector3.new(0, -20.0, 0), rayParams)
 
 		local score = candDir:Dot(baseDir) * 10
 		if wallHit then
@@ -577,6 +651,21 @@ local function findOpenNavigationDirection(char, root, targetRoot)
 		end
 		if not floorHit then
 			score = score - 15
+		elseif belowFromHigh then
+			-- إذا كانت المنطقة المفتوحة للنزول متوفرة يفضّل الاتجاه نحوها لينزل للأرض
+			local descentSpot = findOpenDescentSpot(char, root, targetRoot)
+			if descentSpot then
+				local toDescent = Vector3.new(descentSpot.X - root.Position.X, 0, descentSpot.Z - root.Position.Z)
+				if toDescent.Magnitude > 0.2 then
+					score = score + (candDir:Dot(toDescent.Unit) * 14)
+				end
+			else
+				-- إذا لا توجد منطقة مفتوحة للنزول فلا ينزل نزولاً عشوائياً
+				local dropAtProbe = root.Position.Y - floorHit.Position.Y
+				if dropAtProbe > 3.5 then
+					score = score - 18
+				end
+			end
 		end
 
 		if score > bestScore then
@@ -592,6 +681,10 @@ end
 
 local function shouldJumpAtCorrectSpot(char, hum, root, moveDir, targetRoot)
 	if not hum or not root or not targetRoot then return false end
+	if isTargetBelowFromHighGround(root, targetRoot) then
+		return false
+	end
+
 	local state = hum:GetState()
 	if state == Enum.HumanoidStateType.Jumping or state == Enum.HumanoidStateType.Freefall then
 		return false
@@ -649,9 +742,8 @@ local function focusCameraOnOpenTarget(myRoot, targetRoot)
 	camera.CFrame = CFrame.lookAt(camPos, focusPoint)
 end
 
--- دوران في المكان للأمام ويمين ويسار شوي فقط (بدون مشي وبدون التفاف للخلف)
 local function applyLimitedFrontSpinInPlace(hum, root, dt)
-	if not STATE.FrontSpinEnabled or not hum or not root then return end
+	if not hum or not root then return end
 
 	if hum.MoveDirection.Magnitude < 0.05 then
 		if not baseForwardLook then
@@ -760,7 +852,6 @@ local function buildUI()
 	contentFrame.BackgroundTransparency = 1
 	contentFrame.Parent = mainFrame
 
-	-- الصف الأول: ملاحقة القنبلة + Spin أمامي محدود في المكان
 	local topRow = Instance.new("Frame")
 	topRow.Size = UDim2.new(1, 0, 0, 40)
 	topRow.Position = UDim2.new(0, 0, 0, 0)
@@ -785,7 +876,6 @@ local function buildUI()
 	frontSpinBtn.Parent = topRow
 	Instance.new("UICorner", frontSpinBtn).CornerRadius = UDim.new(0, 10)
 
-	-- الصف الثاني: تحديد سرعة Spin برقم + زر واحد
 	local spinSpeedRow = Instance.new("Frame")
 	spinSpeedRow.Size = UDim2.new(1, 0, 0, 40)
 	spinSpeedRow.Position = UDim2.new(0, 0, 0, 48)
@@ -815,7 +905,6 @@ local function buildUI()
 	applySpinSpeedBtn.Parent = spinSpeedRow
 	Instance.new("UICorner", applySpinSpeedBtn).CornerRadius = UDim.new(0, 10)
 
-	-- الصف الثالث: شاشة الأيباد + رقم FOV
 	local ipadRow = Instance.new("Frame")
 	ipadRow.Size = UDim2.new(1, 0, 0, 40)
 	ipadRow.Position = UDim2.new(0, 0, 0, 96)
@@ -843,7 +932,6 @@ local function buildUI()
 	fovInput.Parent = ipadRow
 	Instance.new("UICorner", fovInput).CornerRadius = UDim.new(0, 10)
 
-	-- الصف الرابع: اختيار تأثير القتل (Kill Effect) بدون روبوكس وهمي
 	local effectRow = Instance.new("Frame")
 	effectRow.Size = UDim2.new(1, 0, 0, 40)
 	effectRow.Position = UDim2.new(0, 0, 0, 144)
@@ -890,13 +978,13 @@ local function buildUI()
 	hintLabel.Font = Enum.Font.Gotham
 	hintLabel.TextSize = 12
 	hintLabel.TextXAlignment = Enum.TextXAlignment.Right
-	hintLabel.Text = "Spin أمامي/يمين/يسار محدود في المكان — تأثير القتل يظهر عند انفجار القنبلة"
+	hintLabel.Text = "نزول من المنطقة المفتوحة فقط — Spin عند القنبلة (3 ثواني وأقل) سرعة 24"
 	hintLabel.Parent = contentFrame
 
 	local function commitSpinSpeed()
 		local num = tonumber(spinSpeedInput.Text)
 		if num then
-			STATE.SpinSpeed = math.clamp(num, 0.5, 50)
+			STATE.SpinSpeed = math.clamp(num, 0.5, 80)
 		end
 		spinSpeedInput.Text = tostring(STATE.SpinSpeed)
 	end
@@ -917,6 +1005,7 @@ local function buildUI()
 		if not STATE.AutoChaseEnabled then
 			cachedNavDir = nil
 			cachedClimbPoint = nil
+			cachedDescentPoint = nil
 			restoreNormalCameraAndMove()
 		end
 		uiRefs.updateButtons()
@@ -985,7 +1074,7 @@ local function buildUI()
 		rightQuickBtn.Text = "ملاحقة : " .. (STATE.AutoChaseEnabled and "شغال" or "مطفي")
 		rightQuickBtn.BackgroundColor3 = STATE.AutoChaseEnabled and activeColor or offColor
 
-		frontSpinBtn.Text = "Spin (أمام/يمين/يسار) : " .. (STATE.FrontSpinEnabled and "شغال" or "مطفي")
+		frontSpinBtn.Text = "Spin (3ث/سرعة 24) : " .. (STATE.FrontSpinEnabled and "شغال" or "مطفي")
 		frontSpinBtn.BackgroundColor3 = STATE.FrontSpinEnabled and activeColor or offColor
 
 		effectDisplayBtn.Text = "تأثير القتل : " .. STATE.SelectedKillEffect
@@ -1034,9 +1123,9 @@ RunService.RenderStepped:Connect(function(dt)
 	end
 
 	local shouldChaseNow = STATE.AutoChaseEnabled and hasBombInHand(char) and isBombTimeFiveOrLess(char)
+	local spinActiveNow = canTriggerSpinNow(char)
 
 	if shouldChaseNow then
-		baseForwardLook = nil
 		local targetRoot = getNearestValidTargetRoot(root)
 		if targetRoot then
 			local openArea = isOpenAreaToTarget(char, root, targetRoot)
@@ -1048,7 +1137,7 @@ RunService.RenderStepped:Connect(function(dt)
 
 			local navDir = findOpenNavigationDirection(char, root, targetRoot)
 			if navDir.Magnitude > 0.1 then
-				hum.AutoRotate = true
+				hum.AutoRotate = not spinActiveNow
 				hum:Move(navDir.Unit, false)
 			end
 
@@ -1064,9 +1153,13 @@ RunService.RenderStepped:Connect(function(dt)
 		end
 	else
 		setNormalCamera()
-		if STATE.FrontSpinEnabled then
-			applyLimitedFrontSpinInPlace(hum, root, dt)
-		elseif hum and not hum.AutoRotate then
+	end
+
+	if spinActiveNow then
+		applyLimitedFrontSpinInPlace(hum, root, dt)
+	else
+		baseForwardLook = nil
+		if hum and not hum.AutoRotate then
 			hum.AutoRotate = true
 		end
 	end
