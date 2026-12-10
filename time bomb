@@ -19,6 +19,19 @@ local KILL_EFFECTS = {
 	"Bronze"
 }
 
+local EFFECT_COLORS = {
+	["Arrow"] = Color3.fromRGB(255, 215, 70),
+	["Explode"] = Color3.fromRGB(255, 130, 35),
+	["Money"] = Color3.fromRGB(65, 225, 105),
+	["Phase Out"] = Color3.fromRGB(220, 235, 255),
+	["Retro"] = Color3.fromRGB(255, 65, 65),
+	["RPG"] = Color3.fromRGB(255, 175, 40),
+	["Tix"] = Color3.fromRGB(245, 185, 55),
+	["Subspace"] = Color3.fromRGB(185, 75, 255),
+	["Blocky"] = Color3.fromRGB(140, 235, 95),
+	["Bronze"] = Color3.fromRGB(185, 125, 75)
+}
+
 local STATE = {
 	AutoChaseEnabled = false,
 	IpadViewEnabled = false,
@@ -28,6 +41,8 @@ local STATE = {
 	CameraPullBack = 16.5,
 	CameraLift = 6.2,
 	FrontSpinEnabled = false,
+	SpinSpeed = 8,
+	MaxFrontSwingDeg = 42, -- أقصى انحراف يمين/يسار حول الأمام (لا يلف للخلف)
 	SelectedKillEffect = "None",
 	KillEffectIndex = 1
 }
@@ -38,7 +53,10 @@ local cachedNavDir = nil
 local cachedNavUntil = 0
 local cachedClimbPoint = nil
 local cachedClimbUntil = 0
-local frontSpinPhase = 0
+
+local spinPhase = 0
+local baseForwardLook = nil
+local trackedBombHolders = {} -- [Player] = { lastPos = Vector3, hadBomb = bool, lastSeen = number }
 
 local function getUiParent()
 	local ok, result = pcall(function()
@@ -92,11 +110,50 @@ end
 
 local function restoreNormalCameraAndMove()
 	setNormalCamera()
+	baseForwardLook = nil
 	local _, hum = getCharacterData()
 	if hum then
 		hum.AutoRotate = true
 		hum:Move(Vector3.zero, false)
 	end
+end
+
+local function spawnEffectBurstAtPosition(pos, effectName)
+	if not pos or effectName == "None" then return end
+	local col = EFFECT_COLORS[effectName] or Color3.fromRGB(255, 215, 95)
+
+	local part = Instance.new("Part")
+	part.Name = "HaiderBombKillEffectPart"
+	part.Size = Vector3.new(1, 1, 1)
+	part.Transparency = 1
+	part.Anchored = true
+	part.CanCollide = false
+	part.CFrame = CFrame.new(pos)
+	part.Parent = workspace
+
+	local emitter = Instance.new("ParticleEmitter")
+	emitter.Color = ColorSequence.new(col)
+	emitter.LightEmission = 0.55
+	emitter.Lifetime = NumberRange.new(0.45, 0.9)
+	emitter.Speed = NumberRange.new(4, 12)
+	emitter.SpreadAngle = Vector2.new(180, 180)
+	emitter.Rate = 80
+	emitter.Size = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.65),
+		NumberSequenceKeypoint.new(1, 0)
+	})
+	emitter.Parent = part
+
+	task.delay(0.18, function()
+		if emitter and emitter.Parent then
+			emitter.Enabled = false
+		end
+	end)
+	task.delay(1.2, function()
+		if part and part.Parent then
+			part:Destroy()
+		end
+	end)
 end
 
 local function clearVisualKillEffect(char)
@@ -122,21 +179,7 @@ local function applyVisualKillEffect(char)
 	folder.Name = "HaiderKillEffectVisual"
 	folder.Parent = char
 
-	local effectName = STATE.SelectedKillEffect
-	local colorMap = {
-		["Arrow"] = Color3.fromRGB(255, 215, 70),
-		["Explode"] = Color3.fromRGB(255, 130, 35),
-		["Money"] = Color3.fromRGB(65, 225, 105),
-		["Phase Out"] = Color3.fromRGB(220, 235, 255),
-		["Retro"] = Color3.fromRGB(255, 65, 65),
-		["RPG"] = Color3.fromRGB(255, 175, 40),
-		["Tix"] = Color3.fromRGB(245, 185, 55),
-		["Subspace"] = Color3.fromRGB(185, 75, 255),
-		["Blocky"] = Color3.fromRGB(140, 235, 95),
-		["Bronze"] = Color3.fromRGB(185, 125, 75)
-	}
-
-	local col = colorMap[effectName] or Color3.fromRGB(255, 215, 95)
+	local col = EFFECT_COLORS[STATE.SelectedKillEffect] or Color3.fromRGB(255, 215, 95)
 
 	local emitter = Instance.new("ParticleEmitter")
 	emitter.Name = "EffectEmitter"
@@ -149,8 +192,6 @@ local function applyVisualKillEffect(char)
 		NumberSequenceKeypoint.new(0, 0.35),
 		NumberSequenceKeypoint.new(1, 0)
 	})
-	emitter.Parent = anchor
-	emitter:SetAttribute("OwnerEffectFolder", folder.Name)
 	emitter.Parent = folder
 end
 
@@ -268,6 +309,38 @@ local function otherPlayerHasBomb(otherPlayer, otherChar)
 	end
 
 	return false
+end
+
+-- مراقبة اللاعبين الذين يحملون القنبلة لإظهار تأثير القتل عند انفجار القنبلة/إقصائهم
+local function updateBombKillEffects()
+	if STATE.SelectedKillEffect == "None" then return end
+
+	for _, otherPlayer in ipairs(Players:GetPlayers()) do
+		if otherPlayer ~= player then
+			local char = otherPlayer.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			local holdingNow = char and hum and hum.Health > 0 and otherPlayerHasBomb(otherPlayer, char)
+
+			if holdingNow and root then
+				trackedBombHolders[otherPlayer] = {
+					lastPos = root.Position,
+					hadBomb = true,
+					lastSeen = os.clock()
+				}
+			else
+				local rec = trackedBombHolders[otherPlayer]
+				if rec and rec.hadBomb then
+					local diedOrVanished = (not hum or hum.Health <= 0 or not root)
+					if diedOrVanished or (os.clock() - rec.lastSeen) < 1.2 then
+						local burstPos = (root and root.Position) or rec.lastPos
+						spawnEffectBurstAtPosition(burstPos, STATE.SelectedKillEffect)
+					end
+					trackedBombHolders[otherPlayer] = nil
+				end
+			end
+		end
+	end
 end
 
 local function getBombRemainingSeconds(char)
@@ -576,15 +649,33 @@ local function focusCameraOnOpenTarget(myRoot, targetRoot)
 	camera.CFrame = CFrame.lookAt(camPos, focusPoint)
 end
 
--- دوران للجهة الأمامية فقط (أمامي فقط بدون التفاف للخلف أو اليمين أو اليسار)
-local function applyFrontOnlySpin(hum, root, dt)
+-- دوران في المكان للأمام ويمين ويسار شوي فقط (بدون مشي وبدون التفاف للخلف)
+local function applyLimitedFrontSpinInPlace(hum, root, dt)
 	if not STATE.FrontSpinEnabled or not hum or not root then return end
-	frontSpinPhase = frontSpinPhase + (dt * 10)
-	local forwardPulse = math.abs(math.sin(frontSpinPhase))
-	local lookFlat = Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
-	if lookFlat.Magnitude > 0.01 then
-		hum:Move(lookFlat.Unit * (0.35 + (forwardPulse * 0.45)), false)
+
+	if hum.MoveDirection.Magnitude < 0.05 then
+		if not baseForwardLook then
+			local lookFlat = Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
+			if lookFlat.Magnitude > 0.01 then
+				baseForwardLook = lookFlat.Unit
+			end
+		end
+	else
+		local moveFlat = Vector3.new(hum.MoveDirection.X, 0, hum.MoveDirection.Z)
+		if moveFlat.Magnitude > 0.01 then
+			baseForwardLook = moveFlat.Unit
+		end
 	end
+
+	if not baseForwardLook then return end
+
+	spinPhase = spinPhase + (dt * math.max(0.5, STATE.SpinSpeed))
+	local swingDeg = math.sin(spinPhase) * STATE.MaxFrontSwingDeg
+	local baseCFrame = CFrame.lookAt(root.Position, root.Position + baseForwardLook)
+	local targetCFrame = baseCFrame * CFrame.Angles(0, math.rad(swingDeg), 0)
+
+	hum.AutoRotate = false
+	root.CFrame = targetCFrame
 end
 
 local function buildUI()
@@ -621,14 +712,13 @@ local function buildUI()
 	rightStroke.Thickness = 1.5
 	rightStroke.Parent = rightQuickBtn
 
-	-- قائمة جانبية عريضة مرتبة
 	local panelWidth = 460
-	local panelHeight = 250
+	local panelHeight = 290
 
 	local mainFrame = Instance.new("Frame")
 	mainFrame.Name = "MainPanel"
 	mainFrame.Size = UDim2.new(0, panelWidth, 0, panelHeight)
-	mainFrame.Position = UDim2.new(0.02, 0, 0.14, 0)
+	mainFrame.Position = UDim2.new(0.02, 0, 0.12, 0)
 	mainFrame.BackgroundColor3 = Color3.fromRGB(16, 22, 42)
 	mainFrame.BorderSizePixel = 0
 	mainFrame.Active = true
@@ -670,6 +760,7 @@ local function buildUI()
 	contentFrame.BackgroundTransparency = 1
 	contentFrame.Parent = mainFrame
 
+	-- الصف الأول: ملاحقة القنبلة + Spin أمامي محدود في المكان
 	local topRow = Instance.new("Frame")
 	topRow.Size = UDim2.new(1, 0, 0, 40)
 	topRow.Position = UDim2.new(0, 0, 0, 0)
@@ -677,7 +768,7 @@ local function buildUI()
 	topRow.Parent = contentFrame
 
 	local chaseBtn = Instance.new("TextButton")
-	chaseBtn.Size = UDim2.new(0.62, -4, 1, 0)
+	chaseBtn.Size = UDim2.new(0.60, -4, 1, 0)
 	chaseBtn.Position = UDim2.new(0, 0, 0, 0)
 	chaseBtn.Font = Enum.Font.GothamBold
 	chaseBtn.TextSize = 13
@@ -686,17 +777,48 @@ local function buildUI()
 	Instance.new("UICorner", chaseBtn).CornerRadius = UDim.new(0, 10)
 
 	local frontSpinBtn = Instance.new("TextButton")
-	frontSpinBtn.Size = UDim2.new(0.38, -4, 1, 0)
-	frontSpinBtn.Position = UDim2.new(0.62, 4, 0, 0)
+	frontSpinBtn.Size = UDim2.new(0.40, -4, 1, 0)
+	frontSpinBtn.Position = UDim2.new(0.60, 4, 0, 0)
 	frontSpinBtn.Font = Enum.Font.GothamBold
 	frontSpinBtn.TextSize = 12
 	frontSpinBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 	frontSpinBtn.Parent = topRow
 	Instance.new("UICorner", frontSpinBtn).CornerRadius = UDim.new(0, 10)
 
+	-- الصف الثاني: تحديد سرعة Spin برقم + زر واحد
+	local spinSpeedRow = Instance.new("Frame")
+	spinSpeedRow.Size = UDim2.new(1, 0, 0, 40)
+	spinSpeedRow.Position = UDim2.new(0, 0, 0, 48)
+	spinSpeedRow.BackgroundTransparency = 1
+	spinSpeedRow.Parent = contentFrame
+
+	local spinSpeedInput = Instance.new("TextBox")
+	spinSpeedInput.Size = UDim2.new(0.50, -4, 1, 0)
+	spinSpeedInput.Position = UDim2.new(0, 0, 0, 0)
+	spinSpeedInput.BackgroundColor3 = Color3.fromRGB(28, 38, 70)
+	spinSpeedInput.TextColor3 = Color3.fromRGB(255, 215, 95)
+	spinSpeedInput.Font = Enum.Font.GothamBold
+	spinSpeedInput.TextSize = 14
+	spinSpeedInput.ClearTextOnFocus = false
+	spinSpeedInput.Text = tostring(STATE.SpinSpeed)
+	spinSpeedInput.Parent = spinSpeedRow
+	Instance.new("UICorner", spinSpeedInput).CornerRadius = UDim.new(0, 10)
+
+	local applySpinSpeedBtn = Instance.new("TextButton")
+	applySpinSpeedBtn.Size = UDim2.new(0.50, -4, 1, 0)
+	applySpinSpeedBtn.Position = UDim2.new(0.50, 4, 0, 0)
+	applySpinSpeedBtn.BackgroundColor3 = Color3.fromRGB(30, 40, 72)
+	applySpinSpeedBtn.TextColor3 = Color3.fromRGB(255, 215, 95)
+	applySpinSpeedBtn.Font = Enum.Font.GothamBold
+	applySpinSpeedBtn.TextSize = 13
+	applySpinSpeedBtn.Text = "تثبيت سرعة Spin"
+	applySpinSpeedBtn.Parent = spinSpeedRow
+	Instance.new("UICorner", applySpinSpeedBtn).CornerRadius = UDim.new(0, 10)
+
+	-- الصف الثالث: شاشة الأيباد + رقم FOV
 	local ipadRow = Instance.new("Frame")
 	ipadRow.Size = UDim2.new(1, 0, 0, 40)
-	ipadRow.Position = UDim2.new(0, 0, 0, 48)
+	ipadRow.Position = UDim2.new(0, 0, 0, 96)
 	ipadRow.BackgroundTransparency = 1
 	ipadRow.Parent = contentFrame
 
@@ -721,9 +843,10 @@ local function buildUI()
 	fovInput.Parent = ipadRow
 	Instance.new("UICorner", fovInput).CornerRadius = UDim.new(0, 10)
 
+	-- الصف الرابع: اختيار تأثير القتل (Kill Effect) بدون روبوكس وهمي
 	local effectRow = Instance.new("Frame")
 	effectRow.Size = UDim2.new(1, 0, 0, 40)
-	effectRow.Position = UDim2.new(0, 0, 0, 96)
+	effectRow.Position = UDim2.new(0, 0, 0, 144)
 	effectRow.BackgroundTransparency = 1
 	effectRow.Parent = contentFrame
 
@@ -760,15 +883,23 @@ local function buildUI()
 	Instance.new("UICorner", nextEffectBtn).CornerRadius = UDim.new(0, 10)
 
 	local hintLabel = Instance.new("TextLabel")
-	hintLabel.Size = UDim2.new(1, 0, 0, 24)
-	hintLabel.Position = UDim2.new(0, 0, 0, 144)
+	hintLabel.Size = UDim2.new(1, 0, 0, 26)
+	hintLabel.Position = UDim2.new(0, 0, 0, 192)
 	hintLabel.BackgroundTransparency = 1
 	hintLabel.TextColor3 = Color3.fromRGB(205, 218, 245)
 	hintLabel.Font = Enum.Font.Gotham
 	hintLabel.TextSize = 12
 	hintLabel.TextXAlignment = Enum.TextXAlignment.Right
-	hintLabel.Text = "يلاحق عند القنبلة (5 ثواني وأقل) — Front Spin أمامي فقط — يطفي من الزر فقط"
+	hintLabel.Text = "Spin أمامي/يمين/يسار محدود في المكان — تأثير القتل يظهر عند انفجار القنبلة"
 	hintLabel.Parent = contentFrame
+
+	local function commitSpinSpeed()
+		local num = tonumber(spinSpeedInput.Text)
+		if num then
+			STATE.SpinSpeed = math.clamp(num, 0.5, 50)
+		end
+		spinSpeedInput.Text = tostring(STATE.SpinSpeed)
+	end
 
 	local function cycleKillEffect(step)
 		local count = #KILL_EFFECTS
@@ -796,8 +927,16 @@ local function buildUI()
 
 	frontSpinBtn.MouseButton1Click:Connect(function()
 		STATE.FrontSpinEnabled = not STATE.FrontSpinEnabled
+		baseForwardLook = nil
+		local _, hum = getCharacterData()
+		if hum and not STATE.FrontSpinEnabled then
+			hum.AutoRotate = true
+		end
 		uiRefs.updateButtons()
 	end)
+
+	applySpinSpeedBtn.MouseButton1Click:Connect(commitSpinSpeed)
+	spinSpeedInput.FocusLost:Connect(commitSpinSpeed)
 
 	prevEffectBtn.MouseButton1Click:Connect(function()
 		cycleKillEffect(-1)
@@ -846,7 +985,7 @@ local function buildUI()
 		rightQuickBtn.Text = "ملاحقة : " .. (STATE.AutoChaseEnabled and "شغال" or "مطفي")
 		rightQuickBtn.BackgroundColor3 = STATE.AutoChaseEnabled and activeColor or offColor
 
-		frontSpinBtn.Text = "Front Spin (أمامي) : " .. (STATE.FrontSpinEnabled and "شغال" or "مطفي")
+		frontSpinBtn.Text = "Spin (أمام/يمين/يسار) : " .. (STATE.FrontSpinEnabled and "شغال" or "مطفي")
 		frontSpinBtn.BackgroundColor3 = STATE.FrontSpinEnabled and activeColor or offColor
 
 		effectDisplayBtn.Text = "تأثير القتل : " .. STATE.SelectedKillEffect
@@ -855,6 +994,7 @@ local function buildUI()
 		ipadBtn.BackgroundColor3 = STATE.IpadViewEnabled and activeColor or offColor
 
 		fovInput.Text = tostring(STATE.IpadFOV)
+		spinSpeedInput.Text = tostring(STATE.SpinSpeed)
 	end
 
 	uiRefs.updateButtons()
@@ -863,6 +1003,7 @@ end
 buildUI()
 
 player.CharacterAdded:Connect(function(newChar)
+	baseForwardLook = nil
 	local hum = newChar:WaitForChild("Humanoid", 10)
 	if hum then
 		hum.AutoRotate = true
@@ -878,6 +1019,8 @@ player.CharacterAdded:Connect(function(newChar)
 end)
 
 RunService.RenderStepped:Connect(function(dt)
+	updateBombKillEffects()
+
 	local char, hum, root = getCharacterData()
 	if not char then
 		if camera and camera.CameraType == Enum.CameraType.Scriptable then
@@ -893,6 +1036,7 @@ RunService.RenderStepped:Connect(function(dt)
 	local shouldChaseNow = STATE.AutoChaseEnabled and hasBombInHand(char) and isBombTimeFiveOrLess(char)
 
 	if shouldChaseNow then
+		baseForwardLook = nil
 		local targetRoot = getNearestValidTargetRoot(root)
 		if targetRoot then
 			local openArea = isOpenAreaToTarget(char, root, targetRoot)
@@ -921,7 +1065,9 @@ RunService.RenderStepped:Connect(function(dt)
 	else
 		setNormalCamera()
 		if STATE.FrontSpinEnabled then
-			applyFrontOnlySpin(hum, root, dt)
+			applyLimitedFrontSpinInPlace(hum, root, dt)
+		elseif hum and not hum.AutoRotate then
+			hum.AutoRotate = true
 		end
 	end
 end)
