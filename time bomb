@@ -16,12 +16,13 @@ local STATE = {
 	MaxSpinBombTimer = 3,
 	MaxVerticalHeightDiff = 2.0,
 	MaxClimbReachHeight = 35,
-	MaxChaseDistance = 85,
+	MaxChaseDistance = 120,
 	CameraPullBack = 16.5,
 	CameraLift = 6.2,
 	SpinSpeed = 24,
 	MaxFrontSwingDeg = 42,
-	JumpAssistEnabled = true
+	JumpAssistEnabled = true,
+	ColorRefreshInterval = 1.0
 }
 
 local uiRefs = {}
@@ -32,6 +33,7 @@ local cachedNavUntil = 0
 local cachedClimbPoint = nil
 local cachedClimbUntil = 0
 local lastJumpTime = 0
+local lastColorRefresh = 0
 local hiddenBombParts = {}
 local playerHighlights = {}
 local manualJumpRequested = false
@@ -164,6 +166,116 @@ local function isSameTeam(otherPlayer, otherChar)
 	return false
 end
 
+local function getMatchTag(obj)
+	if not obj then return nil end
+	for _, attrName in ipairs({ "MatchId", "GameId", "ArenaId", "RoundId", "RoomId", "Match", "Arena", "ServerMatch" }) do
+		local val = obj:GetAttribute(attrName)
+		if val ~= nil and tostring(val) ~= "" then
+			return tostring(val)
+		end
+	end
+	return nil
+end
+
+local function isInSameMatchAsMe(otherPlayer, otherChar, otherHum, otherRoot, myChar, myRoot)
+	if not otherPlayer or not otherChar or not otherHum or not otherRoot then
+		return false
+	end
+	if otherHum.Health <= 0 or otherHum.Sit or otherHum.PlatformStand or otherRoot.Anchored then
+		return false
+	end
+
+	if otherChar:GetAttribute("Lobby") == true or otherChar:GetAttribute("Spectating") == true or otherChar:GetAttribute("OutOfGame") == true or otherChar:GetAttribute("InRound") == false then
+		return false
+	end
+	if otherPlayer:GetAttribute("Lobby") == true or otherPlayer:GetAttribute("Spectating") == true or otherPlayer:GetAttribute("InRound") == false then
+		return false
+	end
+
+	local myMatchTag = getMatchTag(myChar) or getMatchTag(player)
+	local otherMatchTag = getMatchTag(otherChar) or getMatchTag(otherPlayer)
+	if myMatchTag and otherMatchTag and myMatchTag ~= otherMatchTag then
+		return false
+	end
+
+	if myRoot then
+		local flatDist = Vector2.new(otherRoot.Position.X - myRoot.Position.X, otherRoot.Position.Z - myRoot.Position.Z).Magnitude
+		if flatDist > STATE.MaxChaseDistance then
+			return false
+		end
+
+		local heightDiff = otherRoot.Position.Y - myRoot.Position.Y
+		if heightDiff > STATE.MaxClimbReachHeight or heightDiff < -25 then
+			return false
+		end
+	end
+
+	return true
+end
+
+-- تصنيف حي ومباشر حسب القيم الحالي:
+-- "Green" (فريقك) | "Red" (في نفس القيم الذي أنت فيه) | "Blue" (خرج من القيم أو ليس في نفس القيم)
+local function classifyPlayerRole(otherPlayer, otherChar, otherHum, otherRoot, myChar, myRoot)
+	if isSameTeam(otherPlayer, otherChar) then
+		return "Green"
+	end
+
+	if isInSameMatchAsMe(otherPlayer, otherChar, otherHum, otherRoot, myChar, myRoot) then
+		return "Red"
+	end
+
+	return "Blue"
+end
+
+local function updateRoleHighlights(myChar, myRoot)
+	local activePlayers = {}
+	for _, otherPlayer in ipairs(Players:GetPlayers()) do
+		if otherPlayer ~= player then
+			activePlayers[otherPlayer] = true
+			local char = otherPlayer.Character
+			local _, hum, root = getCharacterData(char)
+			local hl = playerHighlights[otherPlayer]
+
+			if char and (hum or root) then
+				if not hl or not hl.Parent then
+					hl = Instance.new("Highlight")
+					hl.Name = "HaiderRoleHighlight"
+					hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+					hl.FillTransparency = 0.45
+					hl.OutlineTransparency = 0.05
+					playerHighlights[otherPlayer] = hl
+				end
+				hl.Adornee = char
+				hl.Parent = char
+
+				local role = classifyPlayerRole(otherPlayer, char, hum, root, myChar, myRoot)
+				if role == "Green" then
+					hl.FillColor = Color3.fromRGB(45, 215, 95)
+					hl.OutlineColor = Color3.fromRGB(20, 140, 55)
+				elseif role == "Blue" then
+					hl.FillColor = Color3.fromRGB(55, 145, 255)
+					hl.OutlineColor = Color3.fromRGB(25, 85, 195)
+				else
+					hl.FillColor = Color3.fromRGB(235, 55, 55)
+					hl.OutlineColor = Color3.fromRGB(165, 20, 20)
+				end
+				hl.Enabled = true
+			elseif hl then
+				hl.Enabled = false
+			end
+		end
+	end
+
+	for p, hl in pairs(playerHighlights) do
+		if not activePlayers[p] then
+			if hl and hl.Parent then
+				hl:Destroy()
+			end
+			playerHighlights[p] = nil
+		end
+	end
+end
+
 local function isBombName(nameStr)
 	local n = string.lower(tostring(nameStr or ""))
 	return string.find(n, "bomb") or string.find(n, "قنبلة") or string.find(n, "time")
@@ -284,92 +396,6 @@ local function otherPlayerHasBomb(otherPlayer, otherChar)
 	return false
 end
 
--- تصنيف اللاعب: "Green" (فريقك) | "Blue" (خارج القيم) | "Red" (معك في القيم)
-local function classifyPlayerRole(otherPlayer, otherChar, otherHum, otherRoot, myRoot)
-	if not otherPlayer or not otherChar or not otherHum or not otherRoot then
-		return "Blue"
-	end
-
-	if isSameTeam(otherPlayer, otherChar) then
-		return "Green"
-	end
-
-	if otherHum.Health <= 0 or otherHum.Sit or otherHum.PlatformStand or otherRoot.Anchored then
-		return "Blue"
-	end
-
-	if otherChar:GetAttribute("Lobby") == true or otherChar:GetAttribute("Spectating") == true or otherChar:GetAttribute("OutOfGame") == true or otherChar:GetAttribute("InRound") == false then
-		return "Blue"
-	end
-
-	if otherPlayer:GetAttribute("Lobby") == true or otherPlayer:GetAttribute("Spectating") == true or otherPlayer:GetAttribute("InRound") == false then
-		return "Blue"
-	end
-
-	if myRoot then
-		local flatDist = Vector2.new(otherRoot.Position.X - myRoot.Position.X, otherRoot.Position.Z - myRoot.Position.Z).Magnitude
-		if flatDist > STATE.MaxChaseDistance then
-			return "Blue"
-		end
-
-		local heightDiff = otherRoot.Position.Y - myRoot.Position.Y
-		if heightDiff > STATE.MaxClimbReachHeight or heightDiff < -20 then
-			return "Blue"
-		end
-	end
-
-	return "Red"
-end
-
-local function updateRoleHighlights(myRoot)
-	local activePlayers = {}
-	for _, otherPlayer in ipairs(Players:GetPlayers()) do
-		if otherPlayer ~= player then
-			activePlayers[otherPlayer] = true
-			local char = otherPlayer.Character
-			local _, hum, root = getCharacterData(char)
-			local hl = playerHighlights[otherPlayer]
-
-			if char and (hum or root) then
-				if not hl or not hl.Parent then
-					hl = Instance.new("Highlight")
-					hl.Name = "HaiderRoleHighlight"
-					hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-					hl.FillTransparency = 0.45
-					hl.OutlineTransparency = 0.05
-					playerHighlights[otherPlayer] = hl
-				end
-				hl.Adornee = char
-				hl.Parent = char
-
-				local role = classifyPlayerRole(otherPlayer, char, hum, root, myRoot)
-				if role == "Green" then
-					hl.FillColor = Color3.fromRGB(45, 215, 95)
-					hl.OutlineColor = Color3.fromRGB(20, 140, 55)
-				elseif role == "Blue" then
-					hl.FillColor = Color3.fromRGB(55, 145, 255)
-					hl.OutlineColor = Color3.fromRGB(25, 85, 195)
-				else
-					hl.FillColor = Color3.fromRGB(235, 55, 55)
-					hl.OutlineColor = Color3.fromRGB(165, 20, 20)
-				end
-				hl.Enabled = true
-			elseif hl then
-				hl.Enabled = false
-			end
-		end
-	end
-
-	for p, hl in pairs(playerHighlights) do
-		if not activePlayers[p] then
-			if hl and hl.Parent then
-				hl:Destroy()
-			end
-			playerHighlights[p] = nil
-		end
-	end
-end
-
 local function getBombRemainingSeconds(char)
 	if not char then return nil end
 
@@ -450,7 +476,7 @@ local function isTargetAbove(myRoot, targetRoot)
 	return (targetRoot.Position.Y - myRoot.Position.Y) > STATE.MaxVerticalHeightDiff
 end
 
-local function getNearestValidTargetRoot(myRoot)
+local function getNearestValidTargetRoot(myChar, myRoot)
 	local nearestRoot = nil
 	local shortestDist = math.huge
 
@@ -458,8 +484,8 @@ local function getNearestValidTargetRoot(myRoot)
 		if otherPlayer ~= player and otherPlayer.Character then
 			local _, otherHum, otherRoot = getCharacterData(otherPlayer.Character)
 			if otherHum and otherRoot then
-				local role = classifyPlayerRole(otherPlayer, otherPlayer.Character, otherHum, otherRoot, myRoot)
-				-- لا يلاحق اللاعب الأزرق (خارج القيم) ولا الأخضر (الفريق) ولا حامل القنبلة
+				local role = classifyPlayerRole(otherPlayer, otherPlayer.Character, otherHum, otherRoot, myChar, myRoot)
+				-- ملاحقة لاعبي القيم الحالي (Red) فقط واستبعاد الأزرق والأخضر وحاملي القنبلة
 				if role == "Red" and not otherPlayerHasBomb(otherPlayer, otherPlayer.Character) then
 					local dist = (otherRoot.Position - myRoot.Position).Magnitude
 					if dist < shortestDist then
@@ -638,7 +664,6 @@ local function findChaseDirection(char, root, targetRoot)
 	return bestDir
 end
 
--- مساعدة قفز من حافة إلى حافة أو صعود للهدف المرتفع
 local function detectEdgeToEdgeJumpAssist(char, hum, root, moveDir, targetRoot)
 	if not STATE.JumpAssistEnabled or not hum or not root then return nil end
 	if (os.clock() - lastJumpTime) < 0.34 then return nil end
@@ -664,17 +689,13 @@ local function detectEdgeToEdgeJumpAssist(char, hum, root, moveDir, targetRoot)
 	rayParams.FilterType = Enum.RaycastFilterType.Exclude
 	rayParams.FilterDescendantsInstances = targetRoot and { char, targetRoot.Parent } or { char }
 
-	-- 1) فحص وجود حافة أمامك مع فجوة ثم حافة مقابلة يمكن القفز إليها
 	local nearFloor = workspace:Raycast(root.Position + (dirUnit * 2.2), Vector3.new(0, -5.5, 0), rayParams)
 	local gapMidFloor = workspace:Raycast(root.Position + (dirUnit * 4.8) + Vector3.new(0, 1.5, 0), Vector3.new(0, -8.5, 0), rayParams)
 	local farEdgeFloor = workspace:Raycast(root.Position + (dirUnit * 8.2) + Vector3.new(0, 3.0, 0), Vector3.new(0, -10.5, 0), rayParams)
 
 	local atEdgeWithTargetEdge = (not nearFloor or not gapMidFloor) and (farEdgeFloor ~= nil) and isOpenAreaAbove(root.Position + (dirUnit * 3.0), rayParams)
-
-	-- 2) قفز متواصل إذا كان الهدف أعلى منك في مكان مفتوح
 	local aboveJump = targetRoot and isTargetAbove(root, targetRoot) and isOpenAreaAbove(root.Position, rayParams)
 
-	-- 3) طفرة على حافة أو قطعة جدار أو سلم أمامك
 	local lowHit = workspace:Raycast(root.Position - Vector3.new(0, 1.2, 0), dirUnit * 4.2, rayParams)
 	local highHit = workspace:Raycast(root.Position + Vector3.new(0, 2.2, 0), dirUnit * 4.2, rayParams)
 	local ledgeJump = lowHit and not highHit and isOpenAreaAbove(root.Position + (dirUnit * 2.5), rayParams)
@@ -896,7 +917,7 @@ local function buildUI()
 	hintLabel.TextSize = 11
 	hintLabel.TextWrapped = true
 	hintLabel.TextXAlignment = Enum.TextXAlignment.Right
-	hintLabel.Text = "ألوان: أحمر (معك) / أخضر (فريق) / أزرق (برا) — قفز حافة لحافة"
+	hintLabel.Text = "ألوان تتجدد كل ثانية حسب قيمك: أحمر (في قيمك) / أزرق (خرج) / أخضر (فريق)"
 	hintLabel.Parent = contentFrame
 
 	local function commitSpinSpeed()
@@ -1017,10 +1038,23 @@ Players.PlayerRemoving:Connect(function(leavingPlayer)
 	end
 end)
 
+-- تحديث الألوان تلقائياً كل ثانية
+task.spawn(function()
+	while true do
+		task.wait(STATE.ColorRefreshInterval)
+		local char, _, root = getCharacterData()
+		updateRoleHighlights(char, root)
+		lastColorRefresh = os.clock()
+	end
+end)
+
 RunService.RenderStepped:Connect(function(dt)
 	local char, hum, root = getCharacterData()
 	if not char then
-		updateRoleHighlights(nil)
+		if (os.clock() - lastColorRefresh) >= STATE.ColorRefreshInterval then
+			updateRoleHighlights(nil, nil)
+			lastColorRefresh = os.clock()
+		end
 		manualJumpRequested = false
 		if camera and camera.CameraType == Enum.CameraType.Scriptable then
 			camera.CameraType = Enum.CameraType.Custom
@@ -1028,7 +1062,10 @@ RunService.RenderStepped:Connect(function(dt)
 		return
 	end
 
-	updateRoleHighlights(root)
+	if (os.clock() - lastColorRefresh) >= STATE.ColorRefreshInterval then
+		updateRoleHighlights(char, root)
+		lastColorRefresh = os.clock()
+	end
 
 	if STATE.HideBombVisualEnabled then
 		applyBombVisualHide(char)
@@ -1046,7 +1083,7 @@ RunService.RenderStepped:Connect(function(dt)
 	local spinActiveNow = STATE.AutoChaseAndSpinEnabled and canTriggerSpinNow(char)
 
 	if chaseActive then
-		targetRoot = getNearestValidTargetRoot(root)
+		targetRoot = getNearestValidTargetRoot(char, root)
 		if targetRoot then
 			focusCameraOnTarget(root, targetRoot)
 			navDir = findChaseDirection(char, root, targetRoot)
@@ -1061,7 +1098,6 @@ RunService.RenderStepped:Connect(function(dt)
 		setNormalCamera()
 	end
 
-	-- مساعدة القفز من حافة إلى حافة (أثناء الملاحقة أو عند رغبتك بالقفز نحو حافة)
 	local jumpDir = detectEdgeToEdgeJumpAssist(char, hum, root, navDir, targetRoot)
 	if jumpDir and (chaseActive or manualJumpRequested) then
 		lastJumpTime = os.clock()
