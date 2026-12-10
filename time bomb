@@ -1,6 +1,7 @@
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local CoreGui = game:GetService("CoreGui")
+local UserInputService = game:GetService("UserInputService")
 
 local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
@@ -19,7 +20,8 @@ local STATE = {
 	CameraPullBack = 16.5,
 	CameraLift = 6.2,
 	SpinSpeed = 24,
-	MaxFrontSwingDeg = 42
+	MaxFrontSwingDeg = 42,
+	JumpAssistEnabled = true
 }
 
 local uiRefs = {}
@@ -31,6 +33,8 @@ local cachedClimbPoint = nil
 local cachedClimbUntil = 0
 local lastJumpTime = 0
 local hiddenBombParts = {}
+local playerHighlights = {}
+local manualJumpRequested = false
 
 local function getUiParent()
 	local ok, result = pcall(function()
@@ -120,7 +124,7 @@ local function hasGreenTeamVisual(char)
 	if not char then return false end
 
 	for _, desc in ipairs(char:GetDescendants()) do
-		if desc:IsA("Highlight") then
+		if desc:IsA("Highlight") and desc.Name ~= "HaiderRoleHighlight" then
 			if desc.Enabled and (isGreenColor(desc.FillColor) or isGreenColor(desc.OutlineColor)) then
 				return true
 			end
@@ -280,37 +284,90 @@ local function otherPlayerHasBomb(otherPlayer, otherChar)
 	return false
 end
 
-local function isPlayerInActiveMatch(otherPlayer, otherChar, otherHum, otherRoot, myRoot)
+-- تصنيف اللاعب: "Green" (فريقك) | "Blue" (خارج القيم) | "Red" (معك في القيم)
+local function classifyPlayerRole(otherPlayer, otherChar, otherHum, otherRoot, myRoot)
 	if not otherPlayer or not otherChar or not otherHum or not otherRoot then
-		return false
+		return "Blue"
 	end
-	if otherHum.Health <= 0 then
-		return false
+
+	if isSameTeam(otherPlayer, otherChar) then
+		return "Green"
 	end
-	if otherHum.Sit or otherHum.PlatformStand then
-		return false
+
+	if otherHum.Health <= 0 or otherHum.Sit or otherHum.PlatformStand or otherRoot.Anchored then
+		return "Blue"
 	end
-	if otherRoot.Anchored then
-		return false
-	end
+
 	if otherChar:GetAttribute("Lobby") == true or otherChar:GetAttribute("Spectating") == true or otherChar:GetAttribute("OutOfGame") == true or otherChar:GetAttribute("InRound") == false then
-		return false
+		return "Blue"
 	end
+
 	if otherPlayer:GetAttribute("Lobby") == true or otherPlayer:GetAttribute("Spectating") == true or otherPlayer:GetAttribute("InRound") == false then
-		return false
+		return "Blue"
 	end
 
-	local flatDist = Vector2.new(otherRoot.Position.X - myRoot.Position.X, otherRoot.Position.Z - myRoot.Position.Z).Magnitude
-	if flatDist > STATE.MaxChaseDistance then
-		return false
+	if myRoot then
+		local flatDist = Vector2.new(otherRoot.Position.X - myRoot.Position.X, otherRoot.Position.Z - myRoot.Position.Z).Magnitude
+		if flatDist > STATE.MaxChaseDistance then
+			return "Blue"
+		end
+
+		local heightDiff = otherRoot.Position.Y - myRoot.Position.Y
+		if heightDiff > STATE.MaxClimbReachHeight or heightDiff < -20 then
+			return "Blue"
+		end
 	end
 
-	local heightDiff = otherRoot.Position.Y - myRoot.Position.Y
-	if heightDiff > STATE.MaxClimbReachHeight or heightDiff < -20 then
-		return false
+	return "Red"
+end
+
+local function updateRoleHighlights(myRoot)
+	local activePlayers = {}
+	for _, otherPlayer in ipairs(Players:GetPlayers()) do
+		if otherPlayer ~= player then
+			activePlayers[otherPlayer] = true
+			local char = otherPlayer.Character
+			local _, hum, root = getCharacterData(char)
+			local hl = playerHighlights[otherPlayer]
+
+			if char and (hum or root) then
+				if not hl or not hl.Parent then
+					hl = Instance.new("Highlight")
+					hl.Name = "HaiderRoleHighlight"
+					hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+					hl.FillTransparency = 0.45
+					hl.OutlineTransparency = 0.05
+					playerHighlights[otherPlayer] = hl
+				end
+				hl.Adornee = char
+				hl.Parent = char
+
+				local role = classifyPlayerRole(otherPlayer, char, hum, root, myRoot)
+				if role == "Green" then
+					hl.FillColor = Color3.fromRGB(45, 215, 95)
+					hl.OutlineColor = Color3.fromRGB(20, 140, 55)
+				elseif role == "Blue" then
+					hl.FillColor = Color3.fromRGB(55, 145, 255)
+					hl.OutlineColor = Color3.fromRGB(25, 85, 195)
+				else
+					hl.FillColor = Color3.fromRGB(235, 55, 55)
+					hl.OutlineColor = Color3.fromRGB(165, 20, 20)
+				end
+				hl.Enabled = true
+			elseif hl then
+				hl.Enabled = false
+			end
+		end
 	end
 
-	return true
+	for p, hl in pairs(playerHighlights) do
+		if not activePlayers[p] then
+			if hl and hl.Parent then
+				hl:Destroy()
+			end
+			playerHighlights[p] = nil
+		end
+	end
 end
 
 local function getBombRemainingSeconds(char)
@@ -398,10 +455,12 @@ local function getNearestValidTargetRoot(myRoot)
 	local shortestDist = math.huge
 
 	for _, otherPlayer in ipairs(Players:GetPlayers()) do
-		if otherPlayer ~= player and otherPlayer.Character and not isSameTeam(otherPlayer, otherPlayer.Character) then
-			if not otherPlayerHasBomb(otherPlayer, otherPlayer.Character) then
-				local _, otherHum, otherRoot = getCharacterData(otherPlayer.Character)
-				if otherHum and otherRoot and isPlayerInActiveMatch(otherPlayer, otherPlayer.Character, otherHum, otherRoot, myRoot) then
+		if otherPlayer ~= player and otherPlayer.Character then
+			local _, otherHum, otherRoot = getCharacterData(otherPlayer.Character)
+			if otherHum and otherRoot then
+				local role = classifyPlayerRole(otherPlayer, otherPlayer.Character, otherHum, otherRoot, myRoot)
+				-- لا يلاحق اللاعب الأزرق (خارج القيم) ولا الأخضر (الفريق) ولا حامل القنبلة
+				if role == "Red" and not otherPlayerHasBomb(otherPlayer, otherPlayer.Character) then
 					local dist = (otherRoot.Position - myRoot.Position).Magnitude
 					if dist < shortestDist then
 						shortestDist = dist
@@ -579,44 +638,52 @@ local function findChaseDirection(char, root, targetRoot)
 	return bestDir
 end
 
-local function shouldJumpToClimbOrClear(char, hum, root, moveDir, targetRoot)
-	if not hum or not root or not targetRoot then return false end
-
-	if (os.clock() - lastJumpTime) < 0.34 then
-		return false
-	end
+-- مساعدة قفز من حافة إلى حافة أو صعود للهدف المرتفع
+local function detectEdgeToEdgeJumpAssist(char, hum, root, moveDir, targetRoot)
+	if not STATE.JumpAssistEnabled or not hum or not root then return nil end
+	if (os.clock() - lastJumpTime) < 0.34 then return nil end
 
 	local flatDir = Vector3.new(moveDir.X, 0, moveDir.Z)
 	if flatDir.Magnitude < 0.15 then
-		local toTarget = Vector3.new(targetRoot.Position.X - root.Position.X, 0, targetRoot.Position.Z - root.Position.Z)
-		if toTarget.Magnitude > 0.2 then
-			flatDir = toTarget.Unit
+		if hum.MoveDirection.Magnitude > 0.15 then
+			flatDir = Vector3.new(hum.MoveDirection.X, 0, hum.MoveDirection.Z)
+		elseif targetRoot then
+			local toTarget = Vector3.new(targetRoot.Position.X - root.Position.X, 0, targetRoot.Position.Z - root.Position.Z)
+			if toTarget.Magnitude > 0.2 then
+				flatDir = toTarget
+			else
+				return nil
+			end
 		else
-			return false
+			return nil
 		end
 	end
 	local dirUnit = flatDir.Unit
 
 	local rayParams = RaycastParams.new()
 	rayParams.FilterType = Enum.RaycastFilterType.Exclude
-	rayParams.FilterDescendantsInstances = { char, targetRoot.Parent }
+	rayParams.FilterDescendantsInstances = targetRoot and { char, targetRoot.Parent } or { char }
 
-	-- قفز متواصل للتقدم والصعود نحو اللاعب إذا كان أعلى منك في مكان مفتوح
-	if isTargetAbove(root, targetRoot) and isOpenAreaAbove(root.Position, rayParams) then
-		return true
+	-- 1) فحص وجود حافة أمامك مع فجوة ثم حافة مقابلة يمكن القفز إليها
+	local nearFloor = workspace:Raycast(root.Position + (dirUnit * 2.2), Vector3.new(0, -5.5, 0), rayParams)
+	local gapMidFloor = workspace:Raycast(root.Position + (dirUnit * 4.8) + Vector3.new(0, 1.5, 0), Vector3.new(0, -8.5, 0), rayParams)
+	local farEdgeFloor = workspace:Raycast(root.Position + (dirUnit * 8.2) + Vector3.new(0, 3.0, 0), Vector3.new(0, -10.5, 0), rayParams)
+
+	local atEdgeWithTargetEdge = (not nearFloor or not gapMidFloor) and (farEdgeFloor ~= nil) and isOpenAreaAbove(root.Position + (dirUnit * 3.0), rayParams)
+
+	-- 2) قفز متواصل إذا كان الهدف أعلى منك في مكان مفتوح
+	local aboveJump = targetRoot and isTargetAbove(root, targetRoot) and isOpenAreaAbove(root.Position, rayParams)
+
+	-- 3) طفرة على حافة أو قطعة جدار أو سلم أمامك
+	local lowHit = workspace:Raycast(root.Position - Vector3.new(0, 1.2, 0), dirUnit * 4.2, rayParams)
+	local highHit = workspace:Raycast(root.Position + Vector3.new(0, 2.2, 0), dirUnit * 4.2, rayParams)
+	local ledgeJump = lowHit and not highHit and isOpenAreaAbove(root.Position + (dirUnit * 2.5), rayParams)
+
+	if atEdgeWithTargetEdge or aboveJump or ledgeJump then
+		return dirUnit
 	end
 
-	-- طفرة على قطعة جدار أو حافة أو سلم أو حاجز نحو منطقة مفتوحة
-	local lowOrigin = root.Position - Vector3.new(0, 1.2, 0)
-	local lowHit = workspace:Raycast(lowOrigin, dirUnit * 4.2, rayParams)
-	local highOrigin = root.Position + Vector3.new(0, 2.2, 0)
-	local highHit = workspace:Raycast(highOrigin, dirUnit * 4.2, rayParams)
-
-	if lowHit and not highHit and isOpenAreaAbove(root.Position + (dirUnit * 2.5), rayParams) then
-		return true
-	end
-
-	return false
+	return nil
 end
 
 local function focusCameraOnTarget(myRoot, targetRoot)
@@ -829,7 +896,7 @@ local function buildUI()
 	hintLabel.TextSize = 11
 	hintLabel.TextWrapped = true
 	hintLabel.TextXAlignment = Enum.TextXAlignment.Right
-	hintLabel.Text = "ملاحقة + قفز وصعود نحو اللاعب + التفاف جانبي مفتوح — Spin (3ث/سرعة 24)"
+	hintLabel.Text = "ألوان: أحمر (معك) / أخضر (فريق) / أزرق (برا) — قفز حافة لحافة"
 	hintLabel.Parent = contentFrame
 
 	local function commitSpinSpeed()
@@ -916,6 +983,10 @@ end
 
 buildUI()
 
+UserInputService.JumpRequest:Connect(function()
+	manualJumpRequested = true
+end)
+
 player.CharacterAdded:Connect(function(newChar)
 	baseForwardLook = nil
 	spinPhase = 0
@@ -937,14 +1008,27 @@ player.CharacterAdded:Connect(function(newChar)
 	applyCameraFOV()
 end)
 
+Players.PlayerRemoving:Connect(function(leavingPlayer)
+	if playerHighlights[leavingPlayer] then
+		pcall(function()
+			playerHighlights[leavingPlayer]:Destroy()
+		end)
+		playerHighlights[leavingPlayer] = nil
+	end
+end)
+
 RunService.RenderStepped:Connect(function(dt)
 	local char, hum, root = getCharacterData()
 	if not char then
+		updateRoleHighlights(nil)
+		manualJumpRequested = false
 		if camera and camera.CameraType == Enum.CameraType.Scriptable then
 			camera.CameraType = Enum.CameraType.Custom
 		end
 		return
 	end
+
+	updateRoleHighlights(root)
 
 	if STATE.HideBombVisualEnabled then
 		applyBombVisualHide(char)
@@ -956,47 +1040,51 @@ RunService.RenderStepped:Connect(function(dt)
 		camera.FieldOfView = STATE.IpadFOV
 	end
 
-	if not STATE.AutoChaseAndSpinEnabled then
-		if camera and camera.CameraType == Enum.CameraType.Scriptable then
-			camera.CameraType = Enum.CameraType.Custom
-		end
-		if hum and not hum.AutoRotate then
-			hum.AutoRotate = true
-		end
-		return
-	end
-
-	local chaseActive = shouldChaseNow(char)
-	local spinActiveNow = canTriggerSpinNow(char)
+	local targetRoot = nil
+	local navDir = Vector3.zero
+	local chaseActive = STATE.AutoChaseAndSpinEnabled and shouldChaseNow(char)
+	local spinActiveNow = STATE.AutoChaseAndSpinEnabled and canTriggerSpinNow(char)
 
 	if chaseActive then
-		local targetRoot = getNearestValidTargetRoot(root)
+		targetRoot = getNearestValidTargetRoot(root)
 		if targetRoot then
 			focusCameraOnTarget(root, targetRoot)
-			local navDir = findChaseDirection(char, root, targetRoot)
+			navDir = findChaseDirection(char, root, targetRoot)
 			if navDir.Magnitude > 0.1 then
 				hum.AutoRotate = not spinActiveNow
 				hum:Move(navDir.Unit, false)
 			end
-			if shouldJumpToClimbOrClear(char, hum, root, navDir, targetRoot) then
-				lastJumpTime = os.clock()
-				hum.Jump = true
-				pcall(function()
-					hum:ChangeState(Enum.HumanoidStateType.Jumping)
-				end)
-			end
 		else
 			setNormalCamera()
 		end
-	else
+	elseif STATE.AutoChaseAndSpinEnabled then
 		setNormalCamera()
+	end
+
+	-- مساعدة القفز من حافة إلى حافة (أثناء الملاحقة أو عند رغبتك بالقفز نحو حافة)
+	local jumpDir = detectEdgeToEdgeJumpAssist(char, hum, root, navDir, targetRoot)
+	if jumpDir and (chaseActive or manualJumpRequested) then
+		lastJumpTime = os.clock()
+		manualJumpRequested = false
+		hum.Jump = true
+		pcall(function()
+			hum:ChangeState(Enum.HumanoidStateType.Jumping)
+		end)
+		local currentVel = root.AssemblyLinearVelocity
+		root.AssemblyLinearVelocity = Vector3.new(
+			jumpDir.X * math.max(hum.WalkSpeed * 1.15, 22),
+			math.max(currentVel.Y, hum.JumpPower > 0 and hum.JumpPower or 52),
+			jumpDir.Z * math.max(hum.WalkSpeed * 1.15, 22)
+		)
+	else
+		manualJumpRequested = false
 	end
 
 	if spinActiveNow then
 		applyLimitedFrontSpinWhileMoving(hum, root, dt)
 	else
 		baseForwardLook = nil
-		if hum and not hum.AutoRotate then
+		if STATE.AutoChaseAndSpinEnabled and hum and not hum.AutoRotate then
 			hum.AutoRotate = true
 		end
 	end
