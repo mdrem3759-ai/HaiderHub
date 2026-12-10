@@ -9,10 +9,12 @@ local STATE = {
 	AutoChaseEnabled = false,
 	IpadViewEnabled = false,
 	IpadFOV = 95,
-	DefaultFOV = 70
+	DefaultFOV = 70,
+	MaxBombTimer = 5
 }
 
 local uiRefs = {}
+local lastJumpTime = 0
 
 local function getUiParent()
 	local ok, result = pcall(function()
@@ -70,27 +72,18 @@ local function restoreNormalCameraAndMove()
 	end
 end
 
-local function hasBomb(char)
+local function isBombName(nameStr)
+	local n = string.lower(tostring(nameStr or ""))
+	return string.find(n, "bomb") or string.find(n, "قنبلة") or string.find(n, "time")
+end
+
+-- التحقق من وجود القنبلة في يد اللاعب حالياً
+local function hasBombInHand(char)
 	if not char then return false end
 
 	for _, item in ipairs(char:GetChildren()) do
-		if item:IsA("Tool") then
-			local n = string.lower(item.Name)
-			if string.find(n, "bomb") or string.find(n, "قنبلة") or string.find(n, "time") then
-				return true
-			end
-		end
-	end
-
-	local backpack = player:FindFirstChild("Backpack")
-	if backpack then
-		for _, item in ipairs(backpack:GetChildren()) do
-			if item:IsA("Tool") then
-				local n = string.lower(item.Name)
-				if string.find(n, "bomb") or string.find(n, "قنبلة") or string.find(n, "time") then
-					return true
-				end
-			end
+		if item:IsA("Tool") and isBombName(item.Name) then
+			return true
 		end
 	end
 
@@ -99,8 +92,7 @@ local function hasBomb(char)
 	end
 
 	for _, obj in ipairs(char:GetDescendants()) do
-		local n = string.lower(obj.Name)
-		if string.find(n, "bomb") or string.find(n, "قنبلة") then
+		if isBombName(obj.Name) then
 			if obj:IsA("BoolValue") and obj.Value == true then
 				return true
 			elseif obj:IsA("BasePart") or obj:IsA("BillboardGui") or obj:IsA("PointLight") or obj:IsA("ParticleEmitter") then
@@ -112,26 +104,173 @@ local function hasBomb(char)
 	return false
 end
 
-local function getNearestPlayerTarget(myRoot)
-	local nearestRoot = nil
-	local nearestHum = nil
-	local shortestDist = math.huge
+-- التحقق من امتلاك أي لاعب آخر للقنبلة (في يده أو حقيبته) لتجنب ملاحقته
+local function otherPlayerHasBomb(otherPlayer, otherChar)
+	if not otherChar then return false end
 
-	for _, otherPlayer in ipairs(Players:GetPlayers()) do
-		if otherPlayer ~= player and otherPlayer.Character then
-			local _, otherHum, otherRoot = getCharacterData(otherPlayer.Character)
-			if otherHum and otherRoot then
-				local dist = (otherRoot.Position - myRoot.Position).Magnitude
-				if dist < shortestDist then
-					shortestDist = dist
-					nearestRoot = otherRoot
-					nearestHum = otherHum
+	for _, item in ipairs(otherChar:GetChildren()) do
+		if item:IsA("Tool") and isBombName(item.Name) then
+			return true
+		end
+	end
+
+	local backpack = otherPlayer and otherPlayer:FindFirstChild("Backpack")
+	if backpack then
+		for _, item in ipairs(backpack:GetChildren()) do
+			if item:IsA("Tool") and isBombName(item.Name) then
+				return true
+			end
+		end
+	end
+
+	if otherChar:GetAttribute("HasBomb") == true or otherChar:GetAttribute("Bomb") == true then
+		return true
+	end
+
+	for _, obj in ipairs(otherChar:GetDescendants()) do
+		if isBombName(obj.Name) then
+			if obj:IsA("BoolValue") and obj.Value == true then
+				return true
+			elseif obj:IsA("BasePart") or obj:IsA("BillboardGui") or obj:IsA("PointLight") or obj:IsA("ParticleEmitter") then
+				return true
+			end
+		end
+	end
+
+	return false
+end
+
+-- استخراج الوقت المتبقي للقنبلة من أدوات اللاعب أو الواجهات المرتبطة بها
+local function getBombRemainingSeconds(char)
+	if not char then return nil end
+
+	local function parseNumberFromText(txt)
+		if type(txt) ~= "string" then return nil end
+		local numStr = string.match(txt, "(%d+%.?%d*)")
+		if numStr then
+			return tonumber(numStr)
+		end
+		return nil
+	end
+
+	for _, item in ipairs(char:GetChildren()) do
+		if item:IsA("Tool") and isBombName(item.Name) then
+			for _, attrName in ipairs({ "Timer", "TimeLeft", "Remaining", "Countdown", "Seconds", "Time" }) do
+				local val = item:GetAttribute(attrName)
+				if type(val) == "number" then
+					return val
+				end
+			end
+			for _, desc in ipairs(item:GetDescendants()) do
+				if desc:IsA("NumberValue") or desc:IsA("IntValue") then
+					if isBombName(desc.Name) or string.find(string.lower(desc.Name), "time") or string.find(string.lower(desc.Name), "count") then
+						return desc.Value
+					end
+				elseif desc:IsA("TextLabel") or desc:IsA("TextButton") then
+					local parsed = parseNumberFromText(desc.Text)
+					if parsed then
+						return parsed
+					end
 				end
 			end
 		end
 	end
 
-	return nearestRoot, nearestHum
+	local playerGui = player:FindFirstChild("PlayerGui")
+	if playerGui then
+		for _, guiObj in ipairs(playerGui:GetDescendants()) do
+			if guiObj:IsA("TextLabel") or guiObj:IsA("TextButton") then
+				if guiObj.Visible then
+					local n = string.lower(guiObj.Name)
+					local parentName = guiObj.Parent and string.lower(guiObj.Parent.Name) or ""
+					if string.find(n, "bomb") or string.find(n, "time") or string.find(n, "timer") or string.find(parentName, "bomb") or string.find(parentName, "time") then
+						local parsed = parseNumberFromText(guiObj.Text)
+						if parsed and parsed <= 60 then
+							return parsed
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return nil
+end
+
+local function isBombTimeFiveOrLess(char)
+	local remaining = getBombRemainingSeconds(char)
+	if remaining ~= nil then
+		return remaining <= STATE.MaxBombTimer and remaining > 0
+	end
+	-- إذا لم يظهر عداد نصي مباشر في الواجهة، يُسمح بالتحقق عند الإمساك بالقنبلة
+	return true
+end
+
+local function getNearestValidTargetRoot(myRoot)
+	local nearestRoot = nil
+	local shortestDist = math.huge
+
+	for _, otherPlayer in ipairs(Players:GetPlayers()) do
+		if otherPlayer ~= player and otherPlayer.Character then
+			if not otherPlayerHasBomb(otherPlayer, otherPlayer.Character) then
+				local _, otherHum, otherRoot = getCharacterData(otherPlayer.Character)
+				if otherHum and otherRoot then
+					local dist = (otherRoot.Position - myRoot.Position).Magnitude
+					if dist < shortestDist then
+						shortestDist = dist
+						nearestRoot = otherRoot
+					end
+				end
+			end
+		end
+	end
+
+	return nearestRoot
+end
+
+-- فحص وجود عائق/درجة مناسبة للقفز أمام اللاعب لتجنب القفز تحت مكان عالٍ لا يوصله
+local function shouldJumpAtCorrectSpot(char, hum, root, targetRoot)
+	if not hum or not root or not targetRoot then return false end
+	local state = hum:GetState()
+	if state == Enum.HumanoidStateType.Jumping or state == Enum.HumanoidStateType.Freefall then
+		return false
+	end
+	if (os.clock() - lastJumpTime) < 0.45 then
+		return false
+	end
+
+	local toTarget = targetRoot.Position - root.Position
+	local flatDir = Vector3.new(toTarget.X, 0, toTarget.Z)
+	if flatDir.Magnitude < 0.5 then return false end
+	local dirUnit = flatDir.Unit
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	rayParams.FilterDescendantsInstances = { char, targetRoot.Parent }
+
+	-- فحص عائق أمامي على مستوى القدم/الركبة (قابل للقفز عليه)
+	local lowOrigin = root.Position - Vector3.new(0, 1.2, 0)
+	local lowHit = workspace:Raycast(lowOrigin, dirUnit * 3.2, rayParams)
+
+	-- فحص وجود سقف أو عائق مرتفع فوق الرأس يمنع الوصول أو يجعل القفز تحته بلا فائدة
+	local highOrigin = root.Position + Vector3.new(0, 2.2, 0)
+	local highHit = workspace:Raycast(highOrigin, dirUnit * 3.5, rayParams)
+
+	if lowHit and not highHit then
+		local obstacleHeight = lowHit.Position.Y - (root.Position.Y - 2.5)
+		if obstacleHeight > 0.8 and obstacleHeight <= 5.5 then
+			return true
+		end
+	end
+
+	-- إذا كان الهدف أعلى بوضوح وقريباً أفقياً ضمن مدى القفز الممكن
+	local heightDiff = targetRoot.Position.Y - root.Position.Y
+	local horizDist = flatDir.Magnitude
+	if heightDiff > 2.0 and heightDiff <= 6.0 and horizDist <= 9.0 and not highHit then
+		return true
+	end
+
+	return false
 end
 
 local function focusCameraOnTarget(myRoot, targetRoot)
@@ -145,7 +284,7 @@ local function focusCameraOnTarget(myRoot, targetRoot)
 	end
 
 	local focusPoint = targetRoot.Position + Vector3.new(0, 1.5, 0)
-	local toTarget = (focusPoint - myRoot.Position)
+	local toTarget = focusPoint - myRoot.Position
 	local flatLook = Vector3.new(toTarget.X, 0, toTarget.Z)
 	local backDir = flatLook.Magnitude > 0.01 and flatLook.Unit or -myRoot.CFrame.LookVector
 
@@ -263,7 +402,7 @@ local function buildUI()
 	hintLabel.Font = Enum.Font.Gotham
 	hintLabel.TextSize = 12
 	hintLabel.TextXAlignment = Enum.TextXAlignment.Right
-	hintLabel.Text = "اكتب رقم حجم الأيباد (70 - 120) واضغط إنتر — الملاحقة تطفي بيدك فقط"
+	hintLabel.Text = "يلاحق عند القنبلة (5 ثواني وأقل) — يطفي من الزر فقط"
 	hintLabel.Parent = contentFrame
 
 	chaseBtn.MouseButton1Click:Connect(function()
@@ -341,8 +480,10 @@ RunService.RenderStepped:Connect(function()
 		camera.FieldOfView = STATE.IpadFOV
 	end
 
-	if STATE.AutoChaseEnabled and hasBomb(char) then
-		local targetRoot, targetHum = getNearestPlayerTarget(root)
+	local shouldChaseNow = STATE.AutoChaseEnabled and hasBombInHand(char) and isBombTimeFiveOrLess(char)
+
+	if shouldChaseNow then
+		local targetRoot = getNearestValidTargetRoot(root)
 		if targetRoot then
 			focusCameraOnTarget(root, targetRoot)
 
@@ -353,14 +494,8 @@ RunService.RenderStepped:Connect(function()
 				hum:Move(flatDir.Unit, false)
 			end
 
-			local targetJumping = targetHum and (
-				targetHum:GetState() == Enum.HumanoidStateType.Jumping or
-				targetHum:GetState() == Enum.HumanoidStateType.Freefall or
-				targetHum.Jump
-			)
-			local targetHigher = (targetRoot.Position.Y - root.Position.Y) > 2.2
-
-			if (targetJumping or targetHigher) and hum:GetState() ~= Enum.HumanoidStateType.Jumping and hum:GetState() ~= Enum.HumanoidStateType.Freefall then
+			if shouldJumpAtCorrectSpot(char, hum, root, targetRoot) then
+				lastJumpTime = os.clock()
 				hum.Jump = true
 				pcall(function()
 					hum:ChangeState(Enum.HumanoidStateType.Jumping)
