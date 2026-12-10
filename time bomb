@@ -7,12 +7,14 @@ local camera = workspace.CurrentCamera
 
 local STATE = {
 	AutoChaseAndSpinEnabled = false,
+	HideBombVisualEnabled = false,
 	IpadViewEnabled = false,
 	IpadFOV = 95,
 	DefaultFOV = 70,
 	MaxBombTimer = 5,
 	MaxSpinBombTimer = 3,
 	MaxVerticalHeightDiff = 3.5,
+	MaxChaseDistance = 85,
 	CameraPullBack = 16.5,
 	CameraLift = 6.2,
 	SpinSpeed = 24,
@@ -24,6 +26,7 @@ local spinPhase = 0
 local baseForwardLook = nil
 local cachedNavDir = nil
 local cachedNavUntil = 0
+local hiddenBombParts = {}
 
 local function getUiParent()
 	local ok, result = pcall(function()
@@ -156,13 +159,69 @@ local function isBombName(nameStr)
 	return string.find(n, "bomb") or string.find(n, "قنبلة") or string.find(n, "time")
 end
 
+local function getBombToolsInCharacter(char)
+	local tools = {}
+	if not char then return tools end
+	for _, item in ipairs(char:GetChildren()) do
+		if item:IsA("Tool") and isBombName(item.Name) then
+			table.insert(tools, item)
+		end
+	end
+	return tools
+end
+
+local function restoreBombVisuals()
+	for obj, prevState in pairs(hiddenBombParts) do
+		if obj and obj.Parent then
+			pcall(function()
+				if obj:IsA("BasePart") and prevState.Transparency ~= nil then
+					obj.Transparency = prevState.Transparency
+				elseif (obj:IsA("Decal") or obj:IsA("Texture")) and prevState.Transparency ~= nil then
+					obj.Transparency = prevState.Transparency
+				elseif (obj:IsA("PointLight") or obj:IsA("SpotLight") or obj:IsA("SurfaceLight") or obj:IsA("ParticleEmitter") or obj:IsA("Beam") or obj:IsA("Trail")) and prevState.Enabled ~= nil then
+					obj.Enabled = prevState.Enabled
+				elseif (obj:IsA("BillboardGui") or obj:IsA("SurfaceGui")) and prevState.Enabled ~= nil then
+					obj.Enabled = prevState.Enabled
+				end
+			end)
+		end
+	end
+	hiddenBombParts = {}
+end
+
+local function applyBombVisualHide(char)
+	if not STATE.HideBombVisualEnabled or not char then
+		restoreBombVisuals()
+		return
+	end
+
+	local bombTools = getBombToolsInCharacter(char)
+	for _, tool in ipairs(bombTools) do
+		for _, desc in ipairs(tool:GetDescendants()) do
+			if not hiddenBombParts[desc] then
+				if desc:IsA("BasePart") then
+					hiddenBombParts[desc] = { Transparency = desc.Transparency }
+					desc.Transparency = 1
+				elseif desc:IsA("Decal") or desc:IsA("Texture") then
+					hiddenBombParts[desc] = { Transparency = desc.Transparency }
+					desc.Transparency = 1
+				elseif desc:IsA("PointLight") or desc:IsA("SpotLight") or desc:IsA("SurfaceLight") or desc:IsA("ParticleEmitter") or desc:IsA("Beam") or desc:IsA("Trail") then
+					hiddenBombParts[desc] = { Enabled = desc.Enabled }
+					desc.Enabled = false
+				elseif desc:IsA("BillboardGui") or desc:IsA("SurfaceGui") then
+					hiddenBombParts[desc] = { Enabled = desc.Enabled }
+					desc.Enabled = false
+				end
+			end
+		end
+	end
+end
+
 local function hasBombInHand(char)
 	if not char then return false end
 
-	for _, item in ipairs(char:GetChildren()) do
-		if item:IsA("Tool") and isBombName(item.Name) then
-			return true
-		end
+	if #getBombToolsInCharacter(char) > 0 then
+		return true
 	end
 
 	if char:GetAttribute("HasBomb") == true or char:GetAttribute("Bomb") == true then
@@ -185,10 +244,8 @@ end
 local function otherPlayerHasBomb(otherPlayer, otherChar)
 	if not otherChar then return false end
 
-	for _, item in ipairs(otherChar:GetChildren()) do
-		if item:IsA("Tool") and isBombName(item.Name) then
-			return true
-		end
+	if #getBombToolsInCharacter(otherChar) > 0 then
+		return true
 	end
 
 	local backpack = otherPlayer and otherPlayer:FindFirstChild("Backpack")
@@ -215,6 +272,31 @@ local function otherPlayerHasBomb(otherPlayer, otherChar)
 	end
 
 	return false
+end
+
+local function isPlayerInActiveMatch(otherPlayer, otherChar, otherHum, otherRoot, myRoot)
+	if not otherPlayer or not otherChar or not otherHum or not otherRoot then
+		return false
+	end
+	if otherHum.Health <= 0 then
+		return false
+	end
+	if otherHum.Sit or otherHum.PlatformStand then
+		return false
+	end
+	if otherChar:GetAttribute("Lobby") == true or otherChar:GetAttribute("Spectating") == true or otherChar:GetAttribute("OutOfGame") == true then
+		return false
+	end
+	if otherPlayer:GetAttribute("Lobby") == true or otherPlayer:GetAttribute("Spectating") == true then
+		return false
+	end
+
+	local flatDist = Vector2.new(otherRoot.Position.X - myRoot.Position.X, otherRoot.Position.Z - myRoot.Position.Z).Magnitude
+	if flatDist > STATE.MaxChaseDistance then
+		return false
+	end
+
+	return true
 end
 
 local function getBombRemainingSeconds(char)
@@ -305,7 +387,7 @@ local function getNearestValidTargetRoot(myRoot)
 		if otherPlayer ~= player and otherPlayer.Character and not isSameTeam(otherPlayer, otherPlayer.Character) then
 			if not otherPlayerHasBomb(otherPlayer, otherPlayer.Character) then
 				local _, otherHum, otherRoot = getCharacterData(otherPlayer.Character)
-				if otherHum and otherRoot and isSameHeightLevel(myRoot, otherRoot) then
+				if otherHum and otherRoot and isPlayerInActiveMatch(otherPlayer, otherPlayer.Character, otherHum, otherRoot, myRoot) and isSameHeightLevel(myRoot, otherRoot) then
 					local dist = (otherRoot.Position - myRoot.Position).Magnitude
 					if dist < shortestDist then
 						shortestDist = dist
@@ -445,7 +527,7 @@ local function buildUI()
 	rightStroke.Parent = rightQuickBtn
 
 	local panelWidth = 460
-	local panelHeight = 250
+	local panelHeight = 292
 
 	local mainFrame = Instance.new("Frame")
 	mainFrame.Name = "MainPanel"
@@ -530,9 +612,18 @@ local function buildUI()
 	applySpinSpeedBtn.Parent = spinSpeedRow
 	Instance.new("UICorner", applySpinSpeedBtn).CornerRadius = UDim.new(0, 10)
 
+	local hideBombBtn = Instance.new("TextButton")
+	hideBombBtn.Size = UDim2.new(1, 0, 0, 40)
+	hideBombBtn.Position = UDim2.new(0, 0, 0, 96)
+	hideBombBtn.Font = Enum.Font.GothamBold
+	hideBombBtn.TextSize = 13
+	hideBombBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	hideBombBtn.Parent = contentFrame
+	Instance.new("UICorner", hideBombBtn).CornerRadius = UDim.new(0, 10)
+
 	local ipadRow = Instance.new("Frame")
 	ipadRow.Size = UDim2.new(1, 0, 0, 40)
-	ipadRow.Position = UDim2.new(0, 0, 0, 96)
+	ipadRow.Position = UDim2.new(0, 0, 0, 144)
 	ipadRow.BackgroundTransparency = 1
 	ipadRow.Parent = contentFrame
 
@@ -559,14 +650,14 @@ local function buildUI()
 
 	local hintLabel = Instance.new("TextLabel")
 	hintLabel.Size = UDim2.new(1, 0, 0, 42)
-	hintLabel.Position = UDim2.new(0, 0, 0, 144)
+	hintLabel.Position = UDim2.new(0, 0, 0, 192)
 	hintLabel.BackgroundTransparency = 1
 	hintLabel.TextColor3 = Color3.fromRGB(205, 218, 245)
 	hintLabel.Font = Enum.Font.Gotham
 	hintLabel.TextSize = 11
 	hintLabel.TextWrapped = true
 	hintLabel.TextXAlignment = Enum.TextXAlignment.Right
-	hintLabel.Text = "ملاحقة حقيقية عند 5ث أو أقل — Spin (3ث/سرعة 24) — تحكمك شغال دائماً"
+	hintLabel.Text = "يستبعد لاعبي اللوبّي/خارج الجولة — إخفاء القنبلة بصرياً عندك — Spin (3ث/سرعة 24)"
 	hintLabel.Parent = contentFrame
 
 	local function commitSpinSpeed()
@@ -591,6 +682,17 @@ local function buildUI()
 
 	applySpinSpeedBtn.MouseButton1Click:Connect(commitSpinSpeed)
 	spinSpeedInput.FocusLost:Connect(commitSpinSpeed)
+
+	hideBombBtn.MouseButton1Click:Connect(function()
+		STATE.HideBombVisualEnabled = not STATE.HideBombVisualEnabled
+		local char = getCharacterData()
+		if STATE.HideBombVisualEnabled and char then
+			applyBombVisualHide(char)
+		else
+			restoreBombVisuals()
+		end
+		uiRefs.updateButtons()
+	end)
 
 	ipadBtn.MouseButton1Click:Connect(function()
 		STATE.IpadViewEnabled = not STATE.IpadViewEnabled
@@ -627,6 +729,9 @@ local function buildUI()
 		rightQuickBtn.Text = "ملاحقة+Spin : " .. (STATE.AutoChaseAndSpinEnabled and "شغال" or "مطفي")
 		rightQuickBtn.BackgroundColor3 = STATE.AutoChaseAndSpinEnabled and activeColor or offColor
 
+		hideBombBtn.Text = "إخفاء القنبلة بصرياً عندك : " .. (STATE.HideBombVisualEnabled and "شغال" or "مطفي")
+		hideBombBtn.BackgroundColor3 = STATE.HideBombVisualEnabled and activeColor or offColor
+
 		ipadBtn.Text = "شاشة الأيباد : " .. (STATE.IpadViewEnabled and "شغال" or "مطفي")
 		ipadBtn.BackgroundColor3 = STATE.IpadViewEnabled and activeColor or offColor
 
@@ -644,6 +749,7 @@ player.CharacterAdded:Connect(function(newChar)
 	spinPhase = 0
 	cachedNavDir = nil
 	cachedNavUntil = 0
+	hiddenBombParts = {}
 	local hum = newChar:WaitForChild("Humanoid", 10)
 	if hum then
 		hum.AutoRotate = true
@@ -664,6 +770,12 @@ RunService.RenderStepped:Connect(function(dt)
 			camera.CameraType = Enum.CameraType.Custom
 		end
 		return
+	end
+
+	if STATE.HideBombVisualEnabled then
+		applyBombVisualHide(char)
+	else
+		restoreBombVisuals()
 	end
 
 	if STATE.IpadViewEnabled and camera and camera.FieldOfView ~= STATE.IpadFOV then
