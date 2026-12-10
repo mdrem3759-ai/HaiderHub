@@ -11,14 +11,16 @@ local STATE = {
 	IpadFOV = 95,
 	DefaultFOV = 70,
 	MaxBombTimer = 5,
-	CameraPullBack = 16.5, -- إبعاد الكاميرا شوي للخلف ليعطي إحساس مسافة أوسع
+	CameraPullBack = 16.5,
 	CameraLift = 6.2
 }
 
 local uiRefs = {}
 local lastJumpTime = 0
-local cachedOpenDir = nil
-local cachedOpenUntil = 0
+local cachedNavDir = nil
+local cachedNavUntil = 0
+local cachedClimbPoint = nil
+local cachedClimbUntil = 0
 
 local function getUiParent()
 	local ok, result = pcall(function()
@@ -79,12 +81,51 @@ local function restoreNormalCameraAndMove()
 	end
 end
 
-local function isSameTeam(otherPlayer)
+local function isGreenColor(col)
+	if typeof(col) ~= "Color3" then return false end
+	local r, g, b = col.R, col.G, col.B
+	return (g >= 0.45) and (g > r + 0.18) and (g > b + 0.15)
+end
+
+local function hasGreenTeamVisual(char)
+	if not char then return false end
+
+	for _, desc in ipairs(char:GetDescendants()) do
+		if desc:IsA("Highlight") then
+			if desc.Enabled and (isGreenColor(desc.FillColor) or isGreenColor(desc.OutlineColor)) then
+				return true
+			end
+		elseif desc:IsA("SelectionBox") then
+			if isGreenColor(desc.Color3) then
+				return true
+			end
+		elseif desc:IsA("PointLight") or desc:IsA("SpotLight") or desc:IsA("SurfaceLight") then
+			if desc.Enabled and isGreenColor(desc.Color) then
+				return true
+			end
+		elseif desc:IsA("BasePart") and desc.Name ~= "HumanoidRootPart" then
+			if isGreenColor(desc.Color) then
+				return true
+			end
+		elseif desc:IsA("Frame") or desc:IsA("ImageLabel") or desc:IsA("TextLabel") then
+			if desc.Visible and isGreenColor(desc.BackgroundColor3) then
+				return true
+			end
+		end
+	end
+
+	return false
+end
+
+local function isSameTeam(otherPlayer, otherChar)
 	if not otherPlayer then return false end
 	if player.Team and otherPlayer.Team and player.Team == otherPlayer.Team then
 		return true
 	end
 	if player.Neutral == false and otherPlayer.Neutral == false and player.TeamColor == otherPlayer.TeamColor then
+		return true
+	end
+	if hasGreenTeamVisual(otherChar or otherPlayer.Character) then
 		return true
 	end
 	return false
@@ -225,7 +266,7 @@ local function getNearestValidTargetRoot(myRoot)
 	local shortestDist = math.huge
 
 	for _, otherPlayer in ipairs(Players:GetPlayers()) do
-		if otherPlayer ~= player and not isSameTeam(otherPlayer) and otherPlayer.Character then
+		if otherPlayer ~= player and otherPlayer.Character and not isSameTeam(otherPlayer, otherPlayer.Character) then
 			if not otherPlayerHasBomb(otherPlayer, otherPlayer.Character) then
 				local _, otherHum, otherRoot = getCharacterData(otherPlayer.Character)
 				if otherHum and otherRoot then
@@ -242,7 +283,6 @@ local function getNearestValidTargetRoot(myRoot)
 	return nearestRoot
 end
 
--- التحقق هل المنطقة مفتوحة بين اللاعب والهدف (بدون حاجز أو ارتفاع يعيق)
 local function isOpenAreaToTarget(char, root, targetRoot)
 	local heightDiff = targetRoot.Position.Y - root.Position.Y
 	if heightDiff > 2.5 then
@@ -265,14 +305,102 @@ local function isOpenAreaToTarget(char, root, targetRoot)
 	return hit == nil
 end
 
-local function findOpenNavigationDirection(char, root, targetRoot)
-	local now = os.clock()
-	if cachedOpenDir and now < cachedOpenUntil then
-		return cachedOpenDir
+-- فحص هل الهدف أعلى منك وهناك حاجز أو سقف يمنع الوصول المباشر
+local function isTargetAboveWithBarrier(char, root, targetRoot)
+	local heightDiff = targetRoot.Position.Y - root.Position.Y
+	if heightDiff <= 2.5 then
+		return false
 	end
 
-	local toTarget = targetRoot.Position - root.Position
-	local flatDir = Vector3.new(toTarget.X, 0, toTarget.Z)
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	rayParams.FilterDescendantsInstances = { char, targetRoot.Parent }
+
+	local flatDelta = Vector3.new(targetRoot.Position.X - root.Position.X, 0, targetRoot.Position.Z - root.Position.Z)
+	local checkDist = math.min(flatDelta.Magnitude, 10.0)
+	if checkDist > 0.5 then
+		local dirUnit = flatDelta.Unit
+		local highHit = workspace:Raycast(root.Position + Vector3.new(0, 2.2, 0), dirUnit * checkDist, rayParams)
+		local midHit = workspace:Raycast(root.Position + Vector3.new(0, 0.5, 0), dirUnit * checkDist, rayParams)
+		if highHit or midHit then
+			return true
+		end
+	end
+
+	local aboveHit = workspace:Raycast(root.Position + Vector3.new(0, 2.0, 0), Vector3.new(0, math.min(heightDiff, 10.0), 0), rayParams)
+	return aboveHit ~= nil
+end
+
+-- البحث عن مكان صعود مناسب يقفز منه اللاعب للصعود نحو مستوى الهدف
+local function findClimbSpotForTarget(char, root, targetRoot)
+	local now = os.clock()
+	if cachedClimbPoint and now < cachedClimbUntil then
+		return cachedClimbPoint
+	end
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	rayParams.FilterDescendantsInstances = { char, targetRoot.Parent }
+
+	local bestSpot = nil
+	local bestScore = -math.huge
+
+	for dist = 4, 18, 3 do
+		for i = -4, 4 do
+			local ang = i * 0.35
+			local dirToTarget = Vector3.new(targetRoot.Position.X - root.Position.X, 0, targetRoot.Position.Z - root.Position.Z)
+			if dirToTarget.Magnitude < 0.1 then
+				dirToTarget = Vector3.new(0, 0, -1)
+			else
+				dirToTarget = dirToTarget.Unit
+			end
+
+			local probeDir = (CFrame.Angles(0, ang, 0) * dirToTarget).Unit
+			local candidateXZ = root.Position + (probeDir * dist)
+
+			local groundRay = workspace:Raycast(Vector3.new(candidateXZ.X, root.Position.Y + 4.0, candidateXZ.Z), Vector3.new(0, -10.0, 0), rayParams)
+			if groundRay then
+				local spotPos = groundRay.Position + Vector3.new(0, 2.5, 0)
+				local skyClear = workspace:Raycast(spotPos + Vector3.new(0, 1.5, 0), Vector3.new(0, 6.5, 0), rayParams) == nil
+				local stepUpHit = workspace:Raycast(spotPos + Vector3.new(0, 0.2, 0), probeDir * 3.5, rayParams)
+
+				if skyClear and stepUpHit then
+					local stepTopY = stepUpHit.Position.Y
+					local heightGain = stepTopY - groundRay.Position.Y
+					if heightGain >= 1.5 and heightGain <= 6.5 then
+						local distToTargetFromSpot = (Vector3.new(targetRoot.Position.X, targetRoot.Position.Y, targetRoot.Position.Z) - spotPos).Magnitude
+						local score = (100 - distToTargetFromSpot) - (dist * 1.4)
+						if score > bestScore then
+							bestScore = score
+							bestSpot = spotPos
+						end
+					end
+				end
+			end
+		end
+	end
+
+	cachedClimbPoint = bestSpot
+	cachedClimbUntil = now + 0.25
+	return bestSpot
+end
+
+local function findOpenNavigationDirection(char, root, targetRoot)
+	local now = os.clock()
+	if cachedNavDir and now < cachedNavUntil then
+		return cachedNavDir
+	end
+
+	local goalPos = targetRoot.Position
+	if isTargetAboveWithBarrier(char, root, targetRoot) then
+		local climbSpot = findClimbSpotForTarget(char, root, targetRoot)
+		if climbSpot then
+			goalPos = climbSpot
+		end
+	end
+
+	local toGoal = goalPos - root.Position
+	local flatDir = Vector3.new(toGoal.X, 0, toGoal.Z)
 	if flatDir.Magnitude < 0.2 then
 		return Vector3.zero
 	end
@@ -313,8 +441,8 @@ local function findOpenNavigationDirection(char, root, targetRoot)
 		end
 	end
 
-	cachedOpenDir = bestDir
-	cachedOpenUntil = now + 0.18
+	cachedNavDir = bestDir
+	cachedNavUntil = now + 0.18
 	return bestDir
 end
 
@@ -344,7 +472,7 @@ local function shouldJumpAtCorrectSpot(char, hum, root, moveDir, targetRoot)
 
 	if lowHit and not highHit then
 		local obstacleHeight = lowHit.Position.Y - (root.Position.Y - 2.5)
-		if obstacleHeight > 0.8 and obstacleHeight <= 5.5 then
+		if obstacleHeight > 0.8 and obstacleHeight <= 6.0 then
 			return true
 		end
 	end
@@ -358,7 +486,6 @@ local function shouldJumpAtCorrectSpot(char, hum, root, moveDir, targetRoot)
 	return false
 end
 
--- تركيز الكاميرا فقط عندما تكون المنطقة مفتوحة مع إبعاد بصري مريح للخلف
 local function focusCameraOnOpenTarget(myRoot, targetRoot)
 	if not camera or not camera.Parent then
 		camera = workspace.CurrentCamera
@@ -396,7 +523,6 @@ local function buildUI()
 		gui.Parent = player:WaitForChild("PlayerGui")
 	end
 
-	-- زر صغير مستقل خارج الواجهة لتشغيل/إطفاء الملاحقة وسحبه لأي مكان
 	local rightQuickBtn = Instance.new("TextButton")
 	rightQuickBtn.Name = "RightQuickToggle"
 	rightQuickBtn.Size = UDim2.new(0, 92, 0, 44)
@@ -511,7 +637,8 @@ local function buildUI()
 	local function toggleAutoChase()
 		STATE.AutoChaseEnabled = not STATE.AutoChaseEnabled
 		if not STATE.AutoChaseEnabled then
-			cachedOpenDir = nil
+			cachedNavDir = nil
+			cachedClimbPoint = nil
 			restoreNormalCameraAndMove()
 		end
 		uiRefs.updateButtons()
