@@ -15,6 +15,8 @@ local STATE = {
 
 local uiRefs = {}
 local lastJumpTime = 0
+local cachedOpenDir = nil
+local cachedOpenUntil = 0
 
 local function getUiParent()
 	local ok, result = pcall(function()
@@ -53,7 +55,7 @@ local function applyCameraFOV()
 	end
 end
 
-local function restoreNormalCameraAndMove()
+local function setNormalCamera()
 	if not camera or not camera.Parent then
 		camera = workspace.CurrentCamera
 	end
@@ -64,7 +66,10 @@ local function restoreNormalCameraAndMove()
 			camera.CameraSubject = hum
 		end
 	end
+end
 
+local function restoreNormalCameraAndMove()
+	setNormalCamera()
 	local _, hum = getCharacterData()
 	if hum then
 		hum.AutoRotate = true
@@ -72,12 +77,22 @@ local function restoreNormalCameraAndMove()
 	end
 end
 
+local function isSameTeam(otherPlayer)
+	if not otherPlayer then return false end
+	if player.Team and otherPlayer.Team and player.Team == otherPlayer.Team then
+		return true
+	end
+	if player.Neutral == false and otherPlayer.Neutral == false and player.TeamColor == otherPlayer.TeamColor then
+		return true
+	end
+	return false
+end
+
 local function isBombName(nameStr)
 	local n = string.lower(tostring(nameStr or ""))
 	return string.find(n, "bomb") or string.find(n, "قنبلة") or string.find(n, "time")
 end
 
--- التحقق من وجود القنبلة في يد اللاعب حالياً
 local function hasBombInHand(char)
 	if not char then return false end
 
@@ -104,7 +119,6 @@ local function hasBombInHand(char)
 	return false
 end
 
--- التحقق من امتلاك أي لاعب آخر للقنبلة (في يده أو حقيبته) لتجنب ملاحقته
 local function otherPlayerHasBomb(otherPlayer, otherChar)
 	if not otherChar then return false end
 
@@ -140,7 +154,6 @@ local function otherPlayerHasBomb(otherPlayer, otherChar)
 	return false
 end
 
--- استخراج الوقت المتبقي للقنبلة من أدوات اللاعب أو الواجهات المرتبطة بها
 local function getBombRemainingSeconds(char)
 	if not char then return nil end
 
@@ -202,7 +215,6 @@ local function isBombTimeFiveOrLess(char)
 	if remaining ~= nil then
 		return remaining <= STATE.MaxBombTimer and remaining > 0
 	end
-	-- إذا لم يظهر عداد نصي مباشر في الواجهة، يُسمح بالتحقق عند الإمساك بالقنبلة
 	return true
 end
 
@@ -211,7 +223,7 @@ local function getNearestValidTargetRoot(myRoot)
 	local shortestDist = math.huge
 
 	for _, otherPlayer in ipairs(Players:GetPlayers()) do
-		if otherPlayer ~= player and otherPlayer.Character then
+		if otherPlayer ~= player and not isSameTeam(otherPlayer) and otherPlayer.Character then
 			if not otherPlayerHasBomb(otherPlayer, otherPlayer.Character) then
 				local _, otherHum, otherRoot = getCharacterData(otherPlayer.Character)
 				if otherHum and otherRoot then
@@ -228,17 +240,7 @@ local function getNearestValidTargetRoot(myRoot)
 	return nearestRoot
 end
 
--- فحص وجود عائق/درجة مناسبة للقفز أمام اللاعب لتجنب القفز تحت مكان عالٍ لا يوصله
-local function shouldJumpAtCorrectSpot(char, hum, root, targetRoot)
-	if not hum or not root or not targetRoot then return false end
-	local state = hum:GetState()
-	if state == Enum.HumanoidStateType.Jumping or state == Enum.HumanoidStateType.Freefall then
-		return false
-	end
-	if (os.clock() - lastJumpTime) < 0.45 then
-		return false
-	end
-
+local function isBlockedAboveOrAhead(char, root, targetRoot)
 	local toTarget = targetRoot.Position - root.Position
 	local flatDir = Vector3.new(toTarget.X, 0, toTarget.Z)
 	if flatDir.Magnitude < 0.5 then return false end
@@ -248,11 +250,90 @@ local function shouldJumpAtCorrectSpot(char, hum, root, targetRoot)
 	rayParams.FilterType = Enum.RaycastFilterType.Exclude
 	rayParams.FilterDescendantsInstances = { char, targetRoot.Parent }
 
-	-- فحص عائق أمامي على مستوى القدم/الركبة (قابل للقفز عليه)
+	local isAbove = (targetRoot.Position.Y - root.Position.Y) > 2.5
+	local highHit = workspace:Raycast(root.Position + Vector3.new(0, 2.0, 0), dirUnit * math.min(flatDir.Magnitude, 8.0), rayParams)
+	local midHit = workspace:Raycast(root.Position + Vector3.new(0, 0.5, 0), dirUnit * math.min(flatDir.Magnitude, 6.0), rayParams)
+
+	if isAbove and (highHit ~= nil or midHit ~= nil) then
+		return true
+	end
+	return false
+end
+
+local function findOpenNavigationDirection(char, root, targetRoot)
+	local now = os.clock()
+	if cachedOpenDir and now < cachedOpenUntil then
+		return cachedOpenDir
+	end
+
+	local toTarget = targetRoot.Position - root.Position
+	local flatDir = Vector3.new(toTarget.X, 0, toTarget.Z)
+	if flatDir.Magnitude < 0.5 then
+		return Vector3.zero
+	end
+	local baseDir = flatDir.Unit
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	rayParams.FilterDescendantsInstances = { char, targetRoot.Parent }
+
+	local angles = { 0, 0.45, -0.45, 0.9, -0.9, 1.35, -1.35, 2.2, -2.2 }
+	local bestDir = baseDir
+	local bestScore = -math.huge
+
+	for _, ang in ipairs(angles) do
+		local rotCFrame = CFrame.Angles(0, ang, 0)
+		local candDir = (rotCFrame * Vector3.new(baseDir.X, 0, baseDir.Z)).Unit
+
+		local wallHit = workspace:Raycast(root.Position + Vector3.new(0, 0.4, 0), candDir * 5.0, rayParams)
+		local overheadHit = workspace:Raycast(root.Position + Vector3.new(0, 2.4, 0), candDir * 5.0, rayParams)
+
+		local forwardProbe = root.Position + (candDir * 4.5) + Vector3.new(0, 1.0, 0)
+		local floorHit = workspace:Raycast(forwardProbe, Vector3.new(0, -6.5, 0), rayParams)
+
+		local score = candDir:Dot(baseDir) * 10
+		if wallHit then
+			score = score - 12
+		end
+		if overheadHit and (targetRoot.Position.Y - root.Position.Y) > 2.0 then
+			score = score - 10
+		end
+		if not floorHit then
+			score = score - 15
+		end
+
+		if score > bestScore then
+			bestScore = score
+			bestDir = candDir
+		end
+	end
+
+	cachedOpenDir = bestDir
+	cachedOpenUntil = now + 0.18
+	return bestDir
+end
+
+local function shouldJumpAtCorrectSpot(char, hum, root, moveDir, targetRoot)
+	if not hum or not root or not targetRoot then return false end
+	local state = hum:GetState()
+	if state == Enum.HumanoidStateType.Jumping or state == Enum.HumanoidStateType.Freefall then
+		return false
+	end
+	if (os.clock() - lastJumpTime) < 0.45 then
+		return false
+	end
+
+	local flatDir = Vector3.new(moveDir.X, 0, moveDir.Z)
+	if flatDir.Magnitude < 0.2 then return false end
+	local dirUnit = flatDir.Unit
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	rayParams.FilterDescendantsInstances = { char, targetRoot.Parent }
+
 	local lowOrigin = root.Position - Vector3.new(0, 1.2, 0)
 	local lowHit = workspace:Raycast(lowOrigin, dirUnit * 3.2, rayParams)
 
-	-- فحص وجود سقف أو عائق مرتفع فوق الرأس يمنع الوصول أو يجعل القفز تحته بلا فائدة
 	local highOrigin = root.Position + Vector3.new(0, 2.2, 0)
 	local highHit = workspace:Raycast(highOrigin, dirUnit * 3.5, rayParams)
 
@@ -263,9 +344,8 @@ local function shouldJumpAtCorrectSpot(char, hum, root, targetRoot)
 		end
 	end
 
-	-- إذا كان الهدف أعلى بوضوح وقريباً أفقياً ضمن مدى القفز الممكن
 	local heightDiff = targetRoot.Position.Y - root.Position.Y
-	local horizDist = flatDir.Magnitude
+	local horizDist = (Vector3.new(targetRoot.Position.X, 0, targetRoot.Position.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
 	if heightDiff > 2.0 and heightDiff <= 6.0 and horizDist <= 9.0 and not highHit then
 		return true
 	end
@@ -309,6 +389,23 @@ local function buildUI()
 	if not gui.Parent then
 		gui.Parent = player:WaitForChild("PlayerGui")
 	end
+
+	-- زر صغير على اليمين لتشغيل وإطفاء الملاحقة بلمسة واحدة
+	local rightQuickBtn = Instance.new("TextButton")
+	rightQuickBtn.Name = "RightQuickToggle"
+	rightQuickBtn.Size = UDim2.new(0, 88, 0, 42)
+	rightQuickBtn.Position = UDim2.new(1, -100, 0.42, 0)
+	rightQuickBtn.Font = Enum.Font.GothamBold
+	rightQuickBtn.TextSize = 12
+	rightQuickBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	rightQuickBtn.Active = true
+	rightQuickBtn.Draggable = true
+	rightQuickBtn.Parent = gui
+	Instance.new("UICorner", rightQuickBtn).CornerRadius = UDim.new(0, 10)
+	local rightStroke = Instance.new("UIStroke")
+	rightStroke.Color = Color3.fromRGB(235, 190, 75)
+	rightStroke.Thickness = 1.5
+	rightStroke.Parent = rightQuickBtn
 
 	local panelWidth = 345
 	local panelHeight = 205
@@ -405,13 +502,17 @@ local function buildUI()
 	hintLabel.Text = "يلاحق عند القنبلة (5 ثواني وأقل) — يطفي من الزر فقط"
 	hintLabel.Parent = contentFrame
 
-	chaseBtn.MouseButton1Click:Connect(function()
+	local function toggleAutoChase()
 		STATE.AutoChaseEnabled = not STATE.AutoChaseEnabled
 		if not STATE.AutoChaseEnabled then
+			cachedOpenDir = nil
 			restoreNormalCameraAndMove()
 		end
 		uiRefs.updateButtons()
-	end)
+	end
+
+	rightQuickBtn.MouseButton1Click:Connect(toggleAutoChase)
+	chaseBtn.MouseButton1Click:Connect(toggleAutoChase)
 
 	ipadBtn.MouseButton1Click:Connect(function()
 		STATE.IpadViewEnabled = not STATE.IpadViewEnabled
@@ -439,11 +540,17 @@ local function buildUI()
 	end)
 
 	uiRefs.updateButtons = function()
+		local activeColor = Color3.fromRGB(24, 115, 70)
+		local offColor = Color3.fromRGB(36, 48, 86)
+
 		chaseBtn.Text = "ملاحقة أقرب لاعب بالقنبلة : " .. (STATE.AutoChaseEnabled and "شغال" or "مطفي")
-		chaseBtn.BackgroundColor3 = STATE.AutoChaseEnabled and Color3.fromRGB(24, 115, 70) or Color3.fromRGB(36, 48, 86)
+		chaseBtn.BackgroundColor3 = STATE.AutoChaseEnabled and activeColor or offColor
+
+		rightQuickBtn.Text = "ملاحقة : " .. (STATE.AutoChaseEnabled and "شغال" or "مطفي")
+		rightQuickBtn.BackgroundColor3 = STATE.AutoChaseEnabled and activeColor or offColor
 
 		ipadBtn.Text = "شاشة الأيباد : " .. (STATE.IpadViewEnabled and "شغال" or "مطفي")
-		ipadBtn.BackgroundColor3 = STATE.IpadViewEnabled and Color3.fromRGB(24, 115, 70) or Color3.fromRGB(36, 48, 86)
+		ipadBtn.BackgroundColor3 = STATE.IpadViewEnabled and activeColor or offColor
 
 		fovInput.Text = tostring(STATE.IpadFOV)
 	end
@@ -485,16 +592,20 @@ RunService.RenderStepped:Connect(function()
 	if shouldChaseNow then
 		local targetRoot = getNearestValidTargetRoot(root)
 		if targetRoot then
-			focusCameraOnTarget(root, targetRoot)
-
-			local toTarget = targetRoot.Position - root.Position
-			local flatDir = Vector3.new(toTarget.X, 0, toTarget.Z)
-			if flatDir.Magnitude > 0.2 then
-				hum.AutoRotate = true
-				hum:Move(flatDir.Unit, false)
+			local blockedAbove = isBlockedAboveOrAhead(char, root, targetRoot)
+			if not blockedAbove then
+				focusCameraOnTarget(root, targetRoot)
+			else
+				setNormalCamera()
 			end
 
-			if shouldJumpAtCorrectSpot(char, hum, root, targetRoot) then
+			local navDir = findOpenNavigationDirection(char, root, targetRoot)
+			if navDir.Magnitude > 0.1 then
+				hum.AutoRotate = true
+				hum:Move(navDir.Unit, false)
+			end
+
+			if shouldJumpAtCorrectSpot(char, hum, root, navDir, targetRoot) then
 				lastJumpTime = os.clock()
 				hum.Jump = true
 				pcall(function()
@@ -502,15 +613,9 @@ RunService.RenderStepped:Connect(function()
 				end)
 			end
 		else
-			if camera and camera.CameraType == Enum.CameraType.Scriptable then
-				camera.CameraType = Enum.CameraType.Custom
-				camera.CameraSubject = hum
-			end
+			setNormalCamera()
 		end
 	else
-		if camera and camera.CameraType == Enum.CameraType.Scriptable then
-			camera.CameraType = Enum.CameraType.Custom
-			camera.CameraSubject = hum
-		end
+		setNormalCamera()
 	end
 end)
