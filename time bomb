@@ -16,7 +16,11 @@ local KILL_EFFECTS = {
 	"Tix",
 	"Subspace",
 	"Blocky",
-	"Bronze"
+	"Bronze",
+	"Void",
+	"Gold",
+	"Neon",
+	"Shadow"
 }
 
 local EFFECT_COLORS = {
@@ -29,33 +33,34 @@ local EFFECT_COLORS = {
 	["Tix"] = Color3.fromRGB(245, 185, 55),
 	["Subspace"] = Color3.fromRGB(185, 75, 255),
 	["Blocky"] = Color3.fromRGB(140, 235, 95),
-	["Bronze"] = Color3.fromRGB(185, 125, 75)
+	["Bronze"] = Color3.fromRGB(185, 125, 75),
+	["Void"] = Color3.fromRGB(95, 35, 165),
+	["Gold"] = Color3.fromRGB(255, 205, 55),
+	["Neon"] = Color3.fromRGB(55, 220, 255),
+	["Shadow"] = Color3.fromRGB(45, 45, 65)
 }
 
 local STATE = {
-	AutoChaseEnabled = false,
+	AutoChaseAndSpinEnabled = false,
+	KillEffectEnabled = true,
 	IpadViewEnabled = false,
 	IpadFOV = 95,
 	DefaultFOV = 70,
 	MaxBombTimer = 5,
 	MaxSpinBombTimer = 3,
+	MaxVerticalHeightDiff = 3.5, -- لا يلاحق إذا كان الهدف فوق وأنا تحت أو أنا فوق وهو تحت
 	CameraPullBack = 16.5,
 	CameraLift = 6.2,
-	FrontSpinEnabled = false,
 	SpinSpeed = 24,
 	MaxFrontSwingDeg = 42,
-	SelectedKillEffect = "None",
-	KillEffectIndex = 1
+	SelectedKillEffect = "Explode",
+	KillEffectIndex = 3
 }
 
 local uiRefs = {}
 local lastJumpTime = 0
 local cachedNavDir = nil
 local cachedNavUntil = 0
-local cachedClimbPoint = nil
-local cachedClimbUntil = 0
-local cachedDescentPoint = nil
-local cachedDescentUntil = 0
 
 local spinPhase = 0
 local baseForwardLook = nil
@@ -111,18 +116,34 @@ local function setNormalCamera()
 	end
 end
 
-local function restoreNormalCameraAndMove()
-	setNormalCamera()
+local function hardStopChaseAndSpin()
+	STATE.AutoChaseAndSpinEnabled = false
+	cachedNavDir = nil
+	cachedNavUntil = 0
 	baseForwardLook = nil
-	local _, hum = getCharacterData()
+	spinPhase = 0
+
+	setNormalCamera()
+
+	local char, hum, root = getCharacterData()
 	if hum then
 		hum.AutoRotate = true
+		hum.Jump = false
 		hum:Move(Vector3.zero, false)
+	end
+	if root then
+		local lookFlat = Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
+		if lookFlat.Magnitude > 0.01 then
+			root.CFrame = CFrame.lookAt(root.Position, root.Position + lookFlat.Unit)
+		end
+	end
+	if char and uiRefs.updateButtons then
+		uiRefs.updateButtons()
 	end
 end
 
 local function spawnEffectBurstAtPosition(pos, effectName)
-	if not pos or effectName == "None" then return end
+	if not STATE.KillEffectEnabled or not pos or effectName == "None" then return end
 	local col = EFFECT_COLORS[effectName] or Color3.fromRGB(255, 215, 95)
 
 	local part = Instance.new("Part")
@@ -136,23 +157,23 @@ local function spawnEffectBurstAtPosition(pos, effectName)
 
 	local emitter = Instance.new("ParticleEmitter")
 	emitter.Color = ColorSequence.new(col)
-	emitter.LightEmission = 0.55
-	emitter.Lifetime = NumberRange.new(0.45, 0.9)
-	emitter.Speed = NumberRange.new(4, 12)
+	emitter.LightEmission = 0.6
+	emitter.Lifetime = NumberRange.new(0.45, 0.95)
+	emitter.Speed = NumberRange.new(5, 13)
 	emitter.SpreadAngle = Vector2.new(180, 180)
-	emitter.Rate = 80
+	emitter.Rate = 90
 	emitter.Size = NumberSequence.new({
-		NumberSequenceKeypoint.new(0, 0.65),
+		NumberSequenceKeypoint.new(0, 0.7),
 		NumberSequenceKeypoint.new(1, 0)
 	})
 	emitter.Parent = part
 
-	task.delay(0.18, function()
+	task.delay(0.2, function()
 		if emitter and emitter.Parent then
 			emitter.Enabled = false
 		end
 	end)
-	task.delay(1.2, function()
+	task.delay(1.25, function()
 		if part and part.Parent then
 			part:Destroy()
 		end
@@ -171,7 +192,7 @@ local function applyVisualKillEffect(char)
 	if not char then return end
 	clearVisualKillEffect(char)
 
-	if STATE.SelectedKillEffect == "None" then
+	if not STATE.KillEffectEnabled or STATE.SelectedKillEffect == "None" then
 		return
 	end
 
@@ -315,7 +336,7 @@ local function otherPlayerHasBomb(otherPlayer, otherChar)
 end
 
 local function updateBombKillEffects()
-	if STATE.SelectedKillEffect == "None" then return end
+	if not STATE.KillEffectEnabled or STATE.SelectedKillEffect == "None" then return end
 
 	for _, otherPlayer in ipairs(Players:GetPlayers()) do
 		if otherPlayer ~= player then
@@ -410,13 +431,17 @@ local function isBombTimeFiveOrLess(char)
 end
 
 local function canTriggerSpinNow(char)
-	if not STATE.FrontSpinEnabled or not char then return false end
+	if not STATE.AutoChaseAndSpinEnabled or not char then return false end
 	if not hasBombInHand(char) then return false end
 	local remaining = getBombRemainingSeconds(char)
 	if remaining ~= nil then
 		return remaining <= STATE.MaxSpinBombTimer and remaining > 0
 	end
 	return false
+end
+
+local function isSameHeightLevel(myRoot, targetRoot)
+	return math.abs(targetRoot.Position.Y - myRoot.Position.Y) <= STATE.MaxVerticalHeightDiff
 end
 
 local function getNearestValidTargetRoot(myRoot)
@@ -427,7 +452,7 @@ local function getNearestValidTargetRoot(myRoot)
 		if otherPlayer ~= player and otherPlayer.Character and not isSameTeam(otherPlayer, otherPlayer.Character) then
 			if not otherPlayerHasBomb(otherPlayer, otherPlayer.Character) then
 				local _, otherHum, otherRoot = getCharacterData(otherPlayer.Character)
-				if otherHum and otherRoot then
+				if otherHum and otherRoot and isSameHeightLevel(myRoot, otherRoot) then
 					local dist = (otherRoot.Position - myRoot.Position).Magnitude
 					if dist < shortestDist then
 						shortestDist = dist
@@ -442,8 +467,7 @@ local function getNearestValidTargetRoot(myRoot)
 end
 
 local function isOpenAreaToTarget(char, root, targetRoot)
-	local heightDiff = math.abs(targetRoot.Position.Y - root.Position.Y)
-	if heightDiff > 2.5 then
+	if not isSameHeightLevel(root, targetRoot) then
 		return false
 	end
 
@@ -463,161 +487,13 @@ local function isOpenAreaToTarget(char, root, targetRoot)
 	return hit == nil
 end
 
-local function isTargetAboveWithBarrier(char, root, targetRoot)
-	local heightDiff = targetRoot.Position.Y - root.Position.Y
-	if heightDiff <= 2.5 then
-		return false
-	end
-
-	local rayParams = RaycastParams.new()
-	rayParams.FilterType = Enum.RaycastFilterType.Exclude
-	rayParams.FilterDescendantsInstances = { char, targetRoot.Parent }
-
-	local flatDelta = Vector3.new(targetRoot.Position.X - root.Position.X, 0, targetRoot.Position.Z - root.Position.Z)
-	local checkDist = math.min(flatDelta.Magnitude, 10.0)
-	if checkDist > 0.5 then
-		local dirUnit = flatDelta.Unit
-		local highHit = workspace:Raycast(root.Position + Vector3.new(0, 2.2, 0), dirUnit * checkDist, rayParams)
-		local midHit = workspace:Raycast(root.Position + Vector3.new(0, 0.5, 0), dirUnit * checkDist, rayParams)
-		if highHit or midHit then
-			return true
-		end
-	end
-
-	local aboveHit = workspace:Raycast(root.Position + Vector3.new(0, 2.0, 0), Vector3.new(0, math.min(heightDiff, 10.0), 0), rayParams)
-	return aboveHit ~= nil
-end
-
-local function isTargetBelowFromHighGround(root, targetRoot)
-	return (root.Position.Y - targetRoot.Position.Y) > 3.0
-end
-
--- البحث عن منطقة مفتوحة للنزول نحو الأرض/مستوى الهدف عندما تكون أنت أعلى منه
-local function findOpenDescentSpot(char, root, targetRoot)
-	local now = os.clock()
-	if cachedDescentPoint and now < cachedDescentUntil then
-		return cachedDescentPoint
-	end
-
-	local rayParams = RaycastParams.new()
-	rayParams.FilterType = Enum.RaycastFilterType.Exclude
-	rayParams.FilterDescendantsInstances = { char, targetRoot.Parent }
-
-	local bestSpot = nil
-	local bestScore = -math.huge
-
-	for dist = 3, 18, 3 do
-		for i = -5, 5 do
-			local ang = i * 0.32
-			local toTarget = Vector3.new(targetRoot.Position.X - root.Position.X, 0, targetRoot.Position.Z - root.Position.Z)
-			local baseDir = toTarget.Magnitude > 0.1 and toTarget.Unit or Vector3.new(0, 0, -1)
-			local probeDir = (CFrame.Angles(0, ang, 0) * baseDir).Unit
-			local candPos = root.Position + (probeDir * dist)
-
-			-- فحص أن المسار للوصول لحافة/منطقة النزول مفتوح بدون جدار
-			local pathClear = workspace:Raycast(root.Position + Vector3.new(0, 1.0, 0), probeDir * dist, rayParams) == nil
-			-- فحص أن السماء/المنطقة فوق نقطة النزول مفتوحة (لا يوجد سقف يمنع النزول)
-			local openAbove = workspace:Raycast(candPos + Vector3.new(0, 0.5, 0), Vector3.new(0, 8.0, 0), rayParams) == nil
-			-- فحص وجود أرضية تحت منطقة النزول قريبة من مستوى الهدف أو الأرض
-			local dropRay = workspace:Raycast(candPos, Vector3.new(0, -25.0, 0), rayParams)
-
-			if pathClear and openAbove and dropRay then
-				local landY = dropRay.Position.Y
-				local nearTargetHeight = math.abs(landY - targetRoot.Position.Y) <= 5.5
-				local hasDrop = (root.Position.Y - landY) >= 2.5
-
-				if hasDrop and nearTargetHeight then
-					local distToTarget = (Vector3.new(targetRoot.Position.X, targetRoot.Position.Y, targetRoot.Position.Z) - dropRay.Position).Magnitude
-					local score = (120 - distToTarget) - (dist * 1.2)
-					if score > bestScore then
-						bestScore = score
-						bestSpot = candPos
-					end
-				end
-			end
-		end
-	end
-
-	cachedDescentPoint = bestSpot
-	cachedDescentUntil = now + 0.25
-	return bestSpot
-end
-
-local function findClimbSpotForTarget(char, root, targetRoot)
-	local now = os.clock()
-	if cachedClimbPoint and now < cachedClimbUntil then
-		return cachedClimbPoint
-	end
-
-	local rayParams = RaycastParams.new()
-	rayParams.FilterType = Enum.RaycastFilterType.Exclude
-	rayParams.FilterDescendantsInstances = { char, targetRoot.Parent }
-
-	local bestSpot = nil
-	local bestScore = -math.huge
-
-	for dist = 4, 18, 3 do
-		for i = -4, 4 do
-			local ang = i * 0.35
-			local dirToTarget = Vector3.new(targetRoot.Position.X - root.Position.X, 0, targetRoot.Position.Z - root.Position.Z)
-			if dirToTarget.Magnitude < 0.1 then
-				dirToTarget = Vector3.new(0, 0, -1)
-			else
-				dirToTarget = dirToTarget.Unit
-			end
-
-			local probeDir = (CFrame.Angles(0, ang, 0) * dirToTarget).Unit
-			local candidateXZ = root.Position + (probeDir * dist)
-
-			local groundRay = workspace:Raycast(Vector3.new(candidateXZ.X, root.Position.Y + 4.0, candidateXZ.Z), Vector3.new(0, -10.0, 0), rayParams)
-			if groundRay then
-				local spotPos = groundRay.Position + Vector3.new(0, 2.5, 0)
-				local skyClear = workspace:Raycast(spotPos + Vector3.new(0, 1.5, 0), Vector3.new(0, 6.5, 0), rayParams) == nil
-				local stepUpHit = workspace:Raycast(spotPos + Vector3.new(0, 0.2, 0), probeDir * 3.5, rayParams)
-
-				if skyClear and stepUpHit then
-					local stepTopY = stepUpHit.Position.Y
-					local heightGain = stepTopY - groundRay.Position.Y
-					if heightGain >= 1.5 and heightGain <= 6.5 then
-						local distToTargetFromSpot = (Vector3.new(targetRoot.Position.X, targetRoot.Position.Y, targetRoot.Position.Z) - spotPos).Magnitude
-						local score = (100 - distToTargetFromSpot) - (dist * 1.4)
-						if score > bestScore then
-							bestScore = score
-							bestSpot = spotPos
-						end
-					end
-				end
-			end
-		end
-	end
-
-	cachedClimbPoint = bestSpot
-	cachedClimbUntil = now + 0.25
-	return bestSpot
-end
-
 local function findOpenNavigationDirection(char, root, targetRoot)
 	local now = os.clock()
 	if cachedNavDir and now < cachedNavUntil then
 		return cachedNavDir
 	end
 
-	local goalPos = targetRoot.Position
-	local belowFromHigh = isTargetBelowFromHighGround(root, targetRoot)
-
-	if isTargetAboveWithBarrier(char, root, targetRoot) then
-		local climbSpot = findClimbSpotForTarget(char, root, targetRoot)
-		if climbSpot then
-			goalPos = climbSpot
-		end
-	elseif belowFromHigh then
-		local descentSpot = findOpenDescentSpot(char, root, targetRoot)
-		if descentSpot then
-			goalPos = descentSpot
-		end
-	end
-
-	local toGoal = goalPos - root.Position
+	local toGoal = targetRoot.Position - root.Position
 	local flatDir = Vector3.new(toGoal.X, 0, toGoal.Z)
 	if flatDir.Magnitude < 0.2 then
 		return Vector3.zero
@@ -637,35 +513,15 @@ local function findOpenNavigationDirection(char, root, targetRoot)
 		local candDir = (rotCFrame * Vector3.new(baseDir.X, 0, baseDir.Z)).Unit
 
 		local wallHit = workspace:Raycast(root.Position + Vector3.new(0, 0.4, 0), candDir * 5.0, rayParams)
-		local overheadHit = workspace:Raycast(root.Position + Vector3.new(0, 2.4, 0), candDir * 5.0, rayParams)
-
 		local forwardProbe = root.Position + (candDir * 4.5) + Vector3.new(0, 1.0, 0)
-		local floorHit = workspace:Raycast(forwardProbe, Vector3.new(0, -20.0, 0), rayParams)
+		local floorHit = workspace:Raycast(forwardProbe, Vector3.new(0, -6.5, 0), rayParams)
 
 		local score = candDir:Dot(baseDir) * 10
 		if wallHit then
 			score = score - 12
 		end
-		if overheadHit and (targetRoot.Position.Y - root.Position.Y) > 2.0 then
-			score = score - 10
-		end
 		if not floorHit then
 			score = score - 15
-		elseif belowFromHigh then
-			-- إذا كانت المنطقة المفتوحة للنزول متوفرة يفضّل الاتجاه نحوها لينزل للأرض
-			local descentSpot = findOpenDescentSpot(char, root, targetRoot)
-			if descentSpot then
-				local toDescent = Vector3.new(descentSpot.X - root.Position.X, 0, descentSpot.Z - root.Position.Z)
-				if toDescent.Magnitude > 0.2 then
-					score = score + (candDir:Dot(toDescent.Unit) * 14)
-				end
-			else
-				-- إذا لا توجد منطقة مفتوحة للنزول فلا ينزل نزولاً عشوائياً
-				local dropAtProbe = root.Position.Y - floorHit.Position.Y
-				if dropAtProbe > 3.5 then
-					score = score - 18
-				end
-			end
 		end
 
 		if score > bestScore then
@@ -679,11 +535,9 @@ local function findOpenNavigationDirection(char, root, targetRoot)
 	return bestDir
 end
 
-local function shouldJumpAtCorrectSpot(char, hum, root, moveDir, targetRoot)
+local function shouldJumpAtObstacle(char, hum, root, moveDir, targetRoot)
 	if not hum or not root or not targetRoot then return false end
-	if isTargetBelowFromHighGround(root, targetRoot) then
-		return false
-	end
+	if not isSameHeightLevel(root, targetRoot) then return false end
 
 	local state = hum:GetState()
 	if state == Enum.HumanoidStateType.Jumping or state == Enum.HumanoidStateType.Freefall then
@@ -709,15 +563,9 @@ local function shouldJumpAtCorrectSpot(char, hum, root, moveDir, targetRoot)
 
 	if lowHit and not highHit then
 		local obstacleHeight = lowHit.Position.Y - (root.Position.Y - 2.5)
-		if obstacleHeight > 0.8 and obstacleHeight <= 6.0 then
+		if obstacleHeight > 0.8 and obstacleHeight <= 5.5 then
 			return true
 		end
-	end
-
-	local heightDiff = targetRoot.Position.Y - root.Position.Y
-	local horizDist = (Vector3.new(targetRoot.Position.X, 0, targetRoot.Position.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
-	if heightDiff > 2.0 and heightDiff <= 6.0 and horizDist <= 9.0 and not highHit then
-		return true
 	end
 
 	return false
@@ -790,10 +638,10 @@ local function buildUI()
 
 	local rightQuickBtn = Instance.new("TextButton")
 	rightQuickBtn.Name = "RightQuickToggle"
-	rightQuickBtn.Size = UDim2.new(0, 92, 0, 44)
-	rightQuickBtn.Position = UDim2.new(0.84, 0, 0.45, 0)
+	rightQuickBtn.Size = UDim2.new(0, 108, 0, 44)
+	rightQuickBtn.Position = UDim2.new(0.82, 0, 0.45, 0)
 	rightQuickBtn.Font = Enum.Font.GothamBold
-	rightQuickBtn.TextSize = 12
+	rightQuickBtn.TextSize = 11
 	rightQuickBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 	rightQuickBtn.Active = true
 	rightQuickBtn.Draggable = true
@@ -805,7 +653,7 @@ local function buildUI()
 	rightStroke.Parent = rightQuickBtn
 
 	local panelWidth = 460
-	local panelHeight = 290
+	local panelHeight = 310
 
 	local mainFrame = Instance.new("Frame")
 	mainFrame.Name = "MainPanel"
@@ -852,30 +700,17 @@ local function buildUI()
 	contentFrame.BackgroundTransparency = 1
 	contentFrame.Parent = mainFrame
 
-	local topRow = Instance.new("Frame")
-	topRow.Size = UDim2.new(1, 0, 0, 40)
-	topRow.Position = UDim2.new(0, 0, 0, 0)
-	topRow.BackgroundTransparency = 1
-	topRow.Parent = contentFrame
+	-- الصف الأول: زر واحد للملاحقة + الـ Spin المحدود
+	local chaseSpinBtn = Instance.new("TextButton")
+	chaseSpinBtn.Size = UDim2.new(1, 0, 0, 40)
+	chaseSpinBtn.Position = UDim2.new(0, 0, 0, 0)
+	chaseSpinBtn.Font = Enum.Font.GothamBold
+	chaseSpinBtn.TextSize = 13
+	chaseSpinBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	chaseSpinBtn.Parent = contentFrame
+	Instance.new("UICorner", chaseSpinBtn).CornerRadius = UDim.new(0, 10)
 
-	local chaseBtn = Instance.new("TextButton")
-	chaseBtn.Size = UDim2.new(0.60, -4, 1, 0)
-	chaseBtn.Position = UDim2.new(0, 0, 0, 0)
-	chaseBtn.Font = Enum.Font.GothamBold
-	chaseBtn.TextSize = 13
-	chaseBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-	chaseBtn.Parent = topRow
-	Instance.new("UICorner", chaseBtn).CornerRadius = UDim.new(0, 10)
-
-	local frontSpinBtn = Instance.new("TextButton")
-	frontSpinBtn.Size = UDim2.new(0.40, -4, 1, 0)
-	frontSpinBtn.Position = UDim2.new(0.60, 4, 0, 0)
-	frontSpinBtn.Font = Enum.Font.GothamBold
-	frontSpinBtn.TextSize = 12
-	frontSpinBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-	frontSpinBtn.Parent = topRow
-	Instance.new("UICorner", frontSpinBtn).CornerRadius = UDim.new(0, 10)
-
+	-- الصف الثاني: سرعة Spin برقم + زر واحد لتثبيتها
 	local spinSpeedRow = Instance.new("Frame")
 	spinSpeedRow.Size = UDim2.new(1, 0, 0, 40)
 	spinSpeedRow.Position = UDim2.new(0, 0, 0, 48)
@@ -905,9 +740,58 @@ local function buildUI()
 	applySpinSpeedBtn.Parent = spinSpeedRow
 	Instance.new("UICorner", applySpinSpeedBtn).CornerRadius = UDim.new(0, 10)
 
+	-- الصف الثالث: تشغيل/إطفاء تأثير القتل + اختيار النوع
+	local effectToggleRow = Instance.new("Frame")
+	effectToggleRow.Size = UDim2.new(1, 0, 0, 40)
+	effectToggleRow.Position = UDim2.new(0, 0, 0, 96)
+	effectToggleRow.BackgroundTransparency = 1
+	effectToggleRow.Parent = contentFrame
+
+	local effectToggleBtn = Instance.new("TextButton")
+	effectToggleBtn.Size = UDim2.new(0.36, -4, 1, 0)
+	effectToggleBtn.Position = UDim2.new(0, 0, 0, 0)
+	effectToggleBtn.Font = Enum.Font.GothamBold
+	effectToggleBtn.TextSize = 12
+	effectToggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	effectToggleBtn.Parent = effectToggleRow
+	Instance.new("UICorner", effectToggleBtn).CornerRadius = UDim.new(0, 10)
+
+	local prevEffectBtn = Instance.new("TextButton")
+	prevEffectBtn.Size = UDim2.new(0.11, -3, 1, 0)
+	prevEffectBtn.Position = UDim2.new(0.36, 2, 0, 0)
+	prevEffectBtn.BackgroundColor3 = Color3.fromRGB(30, 40, 72)
+	prevEffectBtn.Text = "<"
+	prevEffectBtn.TextColor3 = Color3.fromRGB(255, 215, 95)
+	prevEffectBtn.Font = Enum.Font.GothamBold
+	prevEffectBtn.TextSize = 15
+	prevEffectBtn.Parent = effectToggleRow
+	Instance.new("UICorner", prevEffectBtn).CornerRadius = UDim.new(0, 10)
+
+	local effectDisplayBtn = Instance.new("TextButton")
+	effectDisplayBtn.Size = UDim2.new(0.42, -4, 1, 0)
+	effectDisplayBtn.Position = UDim2.new(0.47, 2, 0, 0)
+	effectDisplayBtn.BackgroundColor3 = Color3.fromRGB(24, 34, 64)
+	effectDisplayBtn.TextColor3 = Color3.fromRGB(255, 215, 95)
+	effectDisplayBtn.Font = Enum.Font.GothamBold
+	effectDisplayBtn.TextSize = 12
+	effectDisplayBtn.Parent = effectToggleRow
+	Instance.new("UICorner", effectDisplayBtn).CornerRadius = UDim.new(0, 10)
+
+	local nextEffectBtn = Instance.new("TextButton")
+	nextEffectBtn.Size = UDim2.new(0.11, -3, 1, 0)
+	nextEffectBtn.Position = UDim2.new(0.89, 2, 0, 0)
+	nextEffectBtn.BackgroundColor3 = Color3.fromRGB(30, 40, 72)
+	nextEffectBtn.Text = ">"
+	nextEffectBtn.TextColor3 = Color3.fromRGB(255, 215, 95)
+	nextEffectBtn.Font = Enum.Font.GothamBold
+	nextEffectBtn.TextSize = 15
+	nextEffectBtn.Parent = effectToggleRow
+	Instance.new("UICorner", nextEffectBtn).CornerRadius = UDim.new(0, 10)
+
+	-- الصف الرابع: شاشة الأيباد + رقم FOV
 	local ipadRow = Instance.new("Frame")
 	ipadRow.Size = UDim2.new(1, 0, 0, 40)
-	ipadRow.Position = UDim2.new(0, 0, 0, 96)
+	ipadRow.Position = UDim2.new(0, 0, 0, 144)
 	ipadRow.BackgroundTransparency = 1
 	ipadRow.Parent = contentFrame
 
@@ -932,53 +816,16 @@ local function buildUI()
 	fovInput.Parent = ipadRow
 	Instance.new("UICorner", fovInput).CornerRadius = UDim.new(0, 10)
 
-	local effectRow = Instance.new("Frame")
-	effectRow.Size = UDim2.new(1, 0, 0, 40)
-	effectRow.Position = UDim2.new(0, 0, 0, 144)
-	effectRow.BackgroundTransparency = 1
-	effectRow.Parent = contentFrame
-
-	local prevEffectBtn = Instance.new("TextButton")
-	prevEffectBtn.Size = UDim2.new(0.18, -4, 1, 0)
-	prevEffectBtn.Position = UDim2.new(0, 0, 0, 0)
-	prevEffectBtn.BackgroundColor3 = Color3.fromRGB(30, 40, 72)
-	prevEffectBtn.Text = "<"
-	prevEffectBtn.TextColor3 = Color3.fromRGB(255, 215, 95)
-	prevEffectBtn.Font = Enum.Font.GothamBold
-	prevEffectBtn.TextSize = 15
-	prevEffectBtn.Parent = effectRow
-	Instance.new("UICorner", prevEffectBtn).CornerRadius = UDim.new(0, 10)
-
-	local effectDisplayBtn = Instance.new("TextButton")
-	effectDisplayBtn.Size = UDim2.new(0.64, -4, 1, 0)
-	effectDisplayBtn.Position = UDim2.new(0.18, 2, 0, 0)
-	effectDisplayBtn.BackgroundColor3 = Color3.fromRGB(24, 34, 64)
-	effectDisplayBtn.TextColor3 = Color3.fromRGB(255, 215, 95)
-	effectDisplayBtn.Font = Enum.Font.GothamBold
-	effectDisplayBtn.TextSize = 13
-	effectDisplayBtn.Parent = effectRow
-	Instance.new("UICorner", effectDisplayBtn).CornerRadius = UDim.new(0, 10)
-
-	local nextEffectBtn = Instance.new("TextButton")
-	nextEffectBtn.Size = UDim2.new(0.18, -4, 1, 0)
-	nextEffectBtn.Position = UDim2.new(0.82, 4, 0, 0)
-	nextEffectBtn.BackgroundColor3 = Color3.fromRGB(30, 40, 72)
-	nextEffectBtn.Text = ">"
-	nextEffectBtn.TextColor3 = Color3.fromRGB(255, 215, 95)
-	nextEffectBtn.Font = Enum.Font.GothamBold
-	nextEffectBtn.TextSize = 15
-	nextEffectBtn.Parent = effectRow
-	Instance.new("UICorner", nextEffectBtn).CornerRadius = UDim.new(0, 10)
-
 	local hintLabel = Instance.new("TextLabel")
-	hintLabel.Size = UDim2.new(1, 0, 0, 26)
+	hintLabel.Size = UDim2.new(1, 0, 0, 42)
 	hintLabel.Position = UDim2.new(0, 0, 0, 192)
 	hintLabel.BackgroundTransparency = 1
 	hintLabel.TextColor3 = Color3.fromRGB(205, 218, 245)
 	hintLabel.Font = Enum.Font.Gotham
-	hintLabel.TextSize = 12
+	hintLabel.TextSize = 11
+	hintLabel.TextWrapped = true
 	hintLabel.TextXAlignment = Enum.TextXAlignment.Right
-	hintLabel.Text = "نزول من المنطقة المفتوحة فقط — Spin عند القنبلة (3 ثواني وأقل) سرعة 24"
+	hintLabel.Text = "زر واحد للملاحقة + Spin (3ث/سرعة 24) — بدون ملاحقة عند اختلاف الارتفاع (فوق/تحت)"
 	hintLabel.Parent = contentFrame
 
 	local function commitSpinSpeed()
@@ -989,37 +836,42 @@ local function buildUI()
 		spinSpeedInput.Text = tostring(STATE.SpinSpeed)
 	end
 
-	local function cycleKillEffect(step)
-		local count = #KILL_EFFECTS
-		STATE.KillEffectIndex = ((STATE.KillEffectIndex - 1 + step) % count) + 1
-		STATE.SelectedKillEffect = KILL_EFFECTS[STATE.KillEffectIndex]
+	local function refreshKillEffectOnCharacter()
 		local char = getCharacterData()
 		if char then
 			applyVisualKillEffect(char)
 		end
+	end
+
+	local function cycleKillEffect(step)
+		local count = #KILL_EFFECTS
+		STATE.KillEffectIndex = ((STATE.KillEffectIndex - 1 + step) % count) + 1
+		STATE.SelectedKillEffect = KILL_EFFECTS[STATE.KillEffectIndex]
+		refreshKillEffectOnCharacter()
 		uiRefs.updateButtons()
 	end
 
-	local function toggleAutoChase()
-		STATE.AutoChaseEnabled = not STATE.AutoChaseEnabled
-		if not STATE.AutoChaseEnabled then
-			cachedNavDir = nil
-			cachedClimbPoint = nil
-			cachedDescentPoint = nil
-			restoreNormalCameraAndMove()
+	local function toggleChaseAndSpin()
+		if STATE.AutoChaseAndSpinEnabled then
+			hardStopChaseAndSpin()
+		else
+			STATE.AutoChaseAndSpinEnabled = true
+			uiRefs.updateButtons()
 		end
-		uiRefs.updateButtons()
 	end
 
-	rightQuickBtn.MouseButton1Click:Connect(toggleAutoChase)
-	chaseBtn.MouseButton1Click:Connect(toggleAutoChase)
+	rightQuickBtn.MouseButton1Click:Connect(toggleChaseAndSpin)
+	chaseSpinBtn.MouseButton1Click:Connect(toggleChaseAndSpin)
 
-	frontSpinBtn.MouseButton1Click:Connect(function()
-		STATE.FrontSpinEnabled = not STATE.FrontSpinEnabled
-		baseForwardLook = nil
-		local _, hum = getCharacterData()
-		if hum and not STATE.FrontSpinEnabled then
-			hum.AutoRotate = true
+	effectToggleBtn.MouseButton1Click:Connect(function()
+		STATE.KillEffectEnabled = not STATE.KillEffectEnabled
+		if not STATE.KillEffectEnabled then
+			local char = getCharacterData()
+			if char then
+				clearVisualKillEffect(char)
+			end
+		else
+			refreshKillEffectOnCharacter()
 		end
 		uiRefs.updateButtons()
 	end)
@@ -1068,16 +920,16 @@ local function buildUI()
 		local activeColor = Color3.fromRGB(24, 115, 70)
 		local offColor = Color3.fromRGB(36, 48, 86)
 
-		chaseBtn.Text = "ملاحقة أقرب لاعب بالقنبلة : " .. (STATE.AutoChaseEnabled and "شغال" or "مطفي")
-		chaseBtn.BackgroundColor3 = STATE.AutoChaseEnabled and activeColor or offColor
+		chaseSpinBtn.Text = "ملاحقة + Spin (3ث/سرعة 24) : " .. (STATE.AutoChaseAndSpinEnabled and "شغال" or "مطفي")
+		chaseSpinBtn.BackgroundColor3 = STATE.AutoChaseAndSpinEnabled and activeColor or offColor
 
-		rightQuickBtn.Text = "ملاحقة : " .. (STATE.AutoChaseEnabled and "شغال" or "مطفي")
-		rightQuickBtn.BackgroundColor3 = STATE.AutoChaseEnabled and activeColor or offColor
+		rightQuickBtn.Text = "ملاحقة+Spin : " .. (STATE.AutoChaseAndSpinEnabled and "شغال" or "مطفي")
+		rightQuickBtn.BackgroundColor3 = STATE.AutoChaseAndSpinEnabled and activeColor or offColor
 
-		frontSpinBtn.Text = "Spin (3ث/سرعة 24) : " .. (STATE.FrontSpinEnabled and "شغال" or "مطفي")
-		frontSpinBtn.BackgroundColor3 = STATE.FrontSpinEnabled and activeColor or offColor
+		effectToggleBtn.Text = "تأثير القتل : " .. (STATE.KillEffectEnabled and "شغال" or "مطفي")
+		effectToggleBtn.BackgroundColor3 = STATE.KillEffectEnabled and activeColor or offColor
 
-		effectDisplayBtn.Text = "تأثير القتل : " .. STATE.SelectedKillEffect
+		effectDisplayBtn.Text = "النوع : " .. STATE.SelectedKillEffect
 
 		ipadBtn.Text = "شاشة الأيباد : " .. (STATE.IpadViewEnabled and "شغال" or "مطفي")
 		ipadBtn.BackgroundColor3 = STATE.IpadViewEnabled and activeColor or offColor
@@ -1093,11 +945,12 @@ buildUI()
 
 player.CharacterAdded:Connect(function(newChar)
 	baseForwardLook = nil
+	spinPhase = 0
 	local hum = newChar:WaitForChild("Humanoid", 10)
 	if hum then
 		hum.AutoRotate = true
 	end
-	if not STATE.AutoChaseEnabled and camera then
+	if not STATE.AutoChaseAndSpinEnabled and camera then
 		camera.CameraType = Enum.CameraType.Custom
 		if hum then
 			camera.CameraSubject = hum
@@ -1122,7 +975,14 @@ RunService.RenderStepped:Connect(function(dt)
 		camera.FieldOfView = STATE.IpadFOV
 	end
 
-	local shouldChaseNow = STATE.AutoChaseEnabled and hasBombInHand(char) and isBombTimeFiveOrLess(char)
+	if not STATE.AutoChaseAndSpinEnabled then
+		if camera and camera.CameraType == Enum.CameraType.Scriptable then
+			camera.CameraType = Enum.CameraType.Custom
+		end
+		return
+	end
+
+	local shouldChaseNow = hasBombInHand(char) and isBombTimeFiveOrLess(char)
 	local spinActiveNow = canTriggerSpinNow(char)
 
 	if shouldChaseNow then
@@ -1139,9 +999,11 @@ RunService.RenderStepped:Connect(function(dt)
 			if navDir.Magnitude > 0.1 then
 				hum.AutoRotate = not spinActiveNow
 				hum:Move(navDir.Unit, false)
+			else
+				hum:Move(Vector3.zero, false)
 			end
 
-			if shouldJumpAtCorrectSpot(char, hum, root, navDir, targetRoot) then
+			if shouldJumpAtObstacle(char, hum, root, navDir, targetRoot) then
 				lastJumpTime = os.clock()
 				hum.Jump = true
 				pcall(function()
@@ -1149,9 +1011,11 @@ RunService.RenderStepped:Connect(function(dt)
 				end)
 			end
 		else
+			hum:Move(Vector3.zero, false)
 			setNormalCamera()
 		end
 	else
+		hum:Move(Vector3.zero, false)
 		setNormalCamera()
 	end
 
