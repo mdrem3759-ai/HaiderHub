@@ -6,13 +6,12 @@ local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
 
 local STATE = {
-	AutoBombEnabled = false, -- أوتو ماب تايم بومب (التوجه لأقرب لاعب عند امتلاك القنبلة)
+	AutoChaseEnabled = false,
 	IpadViewEnabled = false,
 	IpadFOV = 95,
 	DefaultFOV = 70
 }
 
-local deathConnection = nil
 local uiRefs = {}
 
 local function getUiParent()
@@ -52,37 +51,23 @@ local function applyCameraFOV()
 	end
 end
 
-local function stopAutoBombMovement()
+local function restoreNormalCameraAndMove()
+	if not camera or not camera.Parent then
+		camera = workspace.CurrentCamera
+	end
+	if camera then
+		camera.CameraType = Enum.CameraType.Custom
+		local _, hum = getCharacterData()
+		if hum then
+			camera.CameraSubject = hum
+		end
+	end
+
 	local _, hum = getCharacterData()
 	if hum then
 		hum.AutoRotate = true
 		hum:Move(Vector3.zero, false)
 	end
-end
-
-local function resetOnDeath()
-	STATE.AutoBombEnabled = false
-	stopAutoBombMovement()
-	if uiRefs.updateButtons then
-		uiRefs.updateButtons()
-	end
-end
-
-local function bindCharacterLifecycle(char)
-	if deathConnection then
-		deathConnection:Disconnect()
-		deathConnection = nil
-	end
-
-	local hum = char:WaitForChild("Humanoid", 10)
-	if hum then
-		hum.AutoRotate = true
-		deathConnection = hum.Died:Connect(function()
-			resetOnDeath()
-		end)
-	end
-
-	applyCameraFOV()
 end
 
 local function hasBomb(char)
@@ -127,8 +112,9 @@ local function hasBomb(char)
 	return false
 end
 
-local function getNearestPlayerRoot(myRoot)
+local function getNearestPlayerTarget(myRoot)
 	local nearestRoot = nil
+	local nearestHum = nil
 	local shortestDist = math.huge
 
 	for _, otherPlayer in ipairs(Players:GetPlayers()) do
@@ -139,12 +125,32 @@ local function getNearestPlayerRoot(myRoot)
 				if dist < shortestDist then
 					shortestDist = dist
 					nearestRoot = otherRoot
+					nearestHum = otherHum
 				end
 			end
 		end
 	end
 
-	return nearestRoot
+	return nearestRoot, nearestHum
+end
+
+local function focusCameraOnTarget(myRoot, targetRoot)
+	if not camera or not camera.Parent then
+		camera = workspace.CurrentCamera
+	end
+	if not camera or not myRoot or not targetRoot then return end
+
+	if camera.CameraType ~= Enum.CameraType.Scriptable then
+		camera.CameraType = Enum.CameraType.Scriptable
+	end
+
+	local focusPoint = targetRoot.Position + Vector3.new(0, 1.5, 0)
+	local toTarget = (focusPoint - myRoot.Position)
+	local flatLook = Vector3.new(toTarget.X, 0, toTarget.Z)
+	local backDir = flatLook.Magnitude > 0.01 and flatLook.Unit or -myRoot.CFrame.LookVector
+
+	local camPos = myRoot.Position - (backDir * 10) + Vector3.new(0, 4.2, 0)
+	camera.CFrame = CFrame.lookAt(camPos, focusPoint)
 end
 
 local function buildUI()
@@ -165,7 +171,7 @@ local function buildUI()
 		gui.Parent = player:WaitForChild("PlayerGui")
 	end
 
-	local panelWidth = 340
+	local panelWidth = 345
 	local panelHeight = 205
 
 	local mainFrame = Instance.new("Frame")
@@ -213,14 +219,14 @@ local function buildUI()
 	contentFrame.BackgroundTransparency = 1
 	contentFrame.Parent = mainFrame
 
-	local autoBtn = Instance.new("TextButton")
-	autoBtn.Size = UDim2.new(1, 0, 0, 44)
-	autoBtn.Position = UDim2.new(0, 0, 0, 0)
-	autoBtn.Font = Enum.Font.GothamBold
-	autoBtn.TextSize = 14
-	autoBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-	autoBtn.Parent = contentFrame
-	Instance.new("UICorner", autoBtn).CornerRadius = UDim.new(0, 10)
+	local chaseBtn = Instance.new("TextButton")
+	chaseBtn.Size = UDim2.new(1, 0, 0, 44)
+	chaseBtn.Position = UDim2.new(0, 0, 0, 0)
+	chaseBtn.Font = Enum.Font.GothamBold
+	chaseBtn.TextSize = 14
+	chaseBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	chaseBtn.Parent = contentFrame
+	Instance.new("UICorner", chaseBtn).CornerRadius = UDim.new(0, 10)
 
 	local ipadRow = Instance.new("Frame")
 	ipadRow.Size = UDim2.new(1, 0, 0, 44)
@@ -257,13 +263,13 @@ local function buildUI()
 	hintLabel.Font = Enum.Font.Gotham
 	hintLabel.TextSize = 12
 	hintLabel.TextXAlignment = Enum.TextXAlignment.Right
-	hintLabel.Text = "اكتب رقم حجم شاشة الأيباد (70 - 120) واضغط إنتر"
+	hintLabel.Text = "اكتب رقم حجم الأيباد (70 - 120) واضغط إنتر — الملاحقة تطفي بيدك فقط"
 	hintLabel.Parent = contentFrame
 
-	autoBtn.MouseButton1Click:Connect(function()
-		STATE.AutoBombEnabled = not STATE.AutoBombEnabled
-		if not STATE.AutoBombEnabled then
-			stopAutoBombMovement()
+	chaseBtn.MouseButton1Click:Connect(function()
+		STATE.AutoChaseEnabled = not STATE.AutoChaseEnabled
+		if not STATE.AutoChaseEnabled then
+			restoreNormalCameraAndMove()
 		end
 		uiRefs.updateButtons()
 	end)
@@ -294,8 +300,8 @@ local function buildUI()
 	end)
 
 	uiRefs.updateButtons = function()
-		autoBtn.Text = "أوتو تايم بومب (أقرب لاعب) : " .. (STATE.AutoBombEnabled and "شغال" or "مطفي")
-		autoBtn.BackgroundColor3 = STATE.AutoBombEnabled and Color3.fromRGB(24, 115, 70) or Color3.fromRGB(36, 48, 86)
+		chaseBtn.Text = "ملاحقة أقرب لاعب بالقنبلة : " .. (STATE.AutoChaseEnabled and "شغال" or "مطفي")
+		chaseBtn.BackgroundColor3 = STATE.AutoChaseEnabled and Color3.fromRGB(24, 115, 70) or Color3.fromRGB(36, 48, 86)
 
 		ipadBtn.Text = "شاشة الأيباد : " .. (STATE.IpadViewEnabled and "شغال" or "مطفي")
 		ipadBtn.BackgroundColor3 = STATE.IpadViewEnabled and Color3.fromRGB(24, 115, 70) or Color3.fromRGB(36, 48, 86)
@@ -307,20 +313,26 @@ local function buildUI()
 end
 
 buildUI()
-if player.Character then
-	bindCharacterLifecycle(player.Character)
-end
 
 player.CharacterAdded:Connect(function(newChar)
-	resetOnDeath()
-	bindCharacterLifecycle(newChar)
+	local hum = newChar:WaitForChild("Humanoid", 10)
+	if hum then
+		hum.AutoRotate = true
+	end
+	if not STATE.AutoChaseEnabled and camera then
+		camera.CameraType = Enum.CameraType.Custom
+		if hum then
+			camera.CameraSubject = hum
+		end
+	end
+	applyCameraFOV()
 end)
 
-RunService.Heartbeat:Connect(function()
+RunService.RenderStepped:Connect(function()
 	local char, hum, root = getCharacterData()
 	if not char then
-		if STATE.AutoBombEnabled then
-			resetOnDeath()
+		if camera and camera.CameraType == Enum.CameraType.Scriptable then
+			camera.CameraType = Enum.CameraType.Custom
 		end
 		return
 	end
@@ -329,17 +341,41 @@ RunService.Heartbeat:Connect(function()
 		camera.FieldOfView = STATE.IpadFOV
 	end
 
-	if STATE.AutoBombEnabled and hasBomb(char) then
-		local targetRoot = getNearestPlayerRoot(root)
+	if STATE.AutoChaseEnabled and hasBomb(char) then
+		local targetRoot, targetHum = getNearestPlayerTarget(root)
 		if targetRoot then
+			focusCameraOnTarget(root, targetRoot)
+
 			local toTarget = targetRoot.Position - root.Position
 			local flatDir = Vector3.new(toTarget.X, 0, toTarget.Z)
 			if flatDir.Magnitude > 0.2 then
 				hum.AutoRotate = true
 				hum:Move(flatDir.Unit, false)
 			end
+
+			local targetJumping = targetHum and (
+				targetHum:GetState() == Enum.HumanoidStateType.Jumping or
+				targetHum:GetState() == Enum.HumanoidStateType.Freefall or
+				targetHum.Jump
+			)
+			local targetHigher = (targetRoot.Position.Y - root.Position.Y) > 2.2
+
+			if (targetJumping or targetHigher) and hum:GetState() ~= Enum.HumanoidStateType.Jumping and hum:GetState() ~= Enum.HumanoidStateType.Freefall then
+				hum.Jump = true
+				pcall(function()
+					hum:ChangeState(Enum.HumanoidStateType.Jumping)
+				end)
+			end
+		else
+			if camera and camera.CameraType == Enum.CameraType.Scriptable then
+				camera.CameraType = Enum.CameraType.Custom
+				camera.CameraSubject = hum
+			end
 		end
 	else
-		stopAutoBombMovement()
+		if camera and camera.CameraType == Enum.CameraType.Scriptable then
+			camera.CameraType = Enum.CameraType.Custom
+			camera.CameraSubject = hum
+		end
 	end
 end)
