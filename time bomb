@@ -10,7 +10,9 @@ local STATE = {
 	IpadViewEnabled = false,
 	IpadFOV = 95,
 	DefaultFOV = 70,
-	MaxBombTimer = 5
+	MaxBombTimer = 5,
+	CameraPullBack = 16.5, -- إبعاد الكاميرا شوي للخلف ليعطي إحساس مسافة أوسع
+	CameraLift = 6.2
 }
 
 local uiRefs = {}
@@ -240,24 +242,27 @@ local function getNearestValidTargetRoot(myRoot)
 	return nearestRoot
 end
 
-local function isBlockedAboveOrAhead(char, root, targetRoot)
-	local toTarget = targetRoot.Position - root.Position
-	local flatDir = Vector3.new(toTarget.X, 0, toTarget.Z)
-	if flatDir.Magnitude < 0.5 then return false end
-	local dirUnit = flatDir.Unit
+-- التحقق هل المنطقة مفتوحة بين اللاعب والهدف (بدون حاجز أو ارتفاع يعيق)
+local function isOpenAreaToTarget(char, root, targetRoot)
+	local heightDiff = targetRoot.Position.Y - root.Position.Y
+	if heightDiff > 2.5 then
+		return false
+	end
+
+	local origin = root.Position + Vector3.new(0, 1.2, 0)
+	local goal = targetRoot.Position + Vector3.new(0, 1.2, 0)
+	local delta = goal - origin
+	local dist = delta.Magnitude
+	if dist < 0.2 then
+		return true
+	end
 
 	local rayParams = RaycastParams.new()
 	rayParams.FilterType = Enum.RaycastFilterType.Exclude
 	rayParams.FilterDescendantsInstances = { char, targetRoot.Parent }
 
-	local isAbove = (targetRoot.Position.Y - root.Position.Y) > 2.5
-	local highHit = workspace:Raycast(root.Position + Vector3.new(0, 2.0, 0), dirUnit * math.min(flatDir.Magnitude, 8.0), rayParams)
-	local midHit = workspace:Raycast(root.Position + Vector3.new(0, 0.5, 0), dirUnit * math.min(flatDir.Magnitude, 6.0), rayParams)
-
-	if isAbove and (highHit ~= nil or midHit ~= nil) then
-		return true
-	end
-	return false
+	local hit = workspace:Raycast(origin, delta.Unit * dist, rayParams)
+	return hit == nil
 end
 
 local function findOpenNavigationDirection(char, root, targetRoot)
@@ -268,7 +273,7 @@ local function findOpenNavigationDirection(char, root, targetRoot)
 
 	local toTarget = targetRoot.Position - root.Position
 	local flatDir = Vector3.new(toTarget.X, 0, toTarget.Z)
-	if flatDir.Magnitude < 0.5 then
+	if flatDir.Magnitude < 0.2 then
 		return Vector3.zero
 	end
 	local baseDir = flatDir.Unit
@@ -353,7 +358,8 @@ local function shouldJumpAtCorrectSpot(char, hum, root, moveDir, targetRoot)
 	return false
 end
 
-local function focusCameraOnTarget(myRoot, targetRoot)
+-- تركيز الكاميرا فقط عندما تكون المنطقة مفتوحة مع إبعاد بصري مريح للخلف
+local function focusCameraOnOpenTarget(myRoot, targetRoot)
 	if not camera or not camera.Parent then
 		camera = workspace.CurrentCamera
 	end
@@ -363,12 +369,12 @@ local function focusCameraOnTarget(myRoot, targetRoot)
 		camera.CameraType = Enum.CameraType.Scriptable
 	end
 
-	local focusPoint = targetRoot.Position + Vector3.new(0, 1.5, 0)
+	local focusPoint = targetRoot.Position + Vector3.new(0, 1.4, 0)
 	local toTarget = focusPoint - myRoot.Position
 	local flatLook = Vector3.new(toTarget.X, 0, toTarget.Z)
 	local backDir = flatLook.Magnitude > 0.01 and flatLook.Unit or -myRoot.CFrame.LookVector
 
-	local camPos = myRoot.Position - (backDir * 10) + Vector3.new(0, 4.2, 0)
+	local camPos = myRoot.Position - (backDir * STATE.CameraPullBack) + Vector3.new(0, STATE.CameraLift, 0)
 	camera.CFrame = CFrame.lookAt(camPos, focusPoint)
 end
 
@@ -390,11 +396,11 @@ local function buildUI()
 		gui.Parent = player:WaitForChild("PlayerGui")
 	end
 
-	-- زر صغير على اليمين لتشغيل وإطفاء الملاحقة بلمسة واحدة
+	-- زر صغير مستقل خارج الواجهة لتشغيل/إطفاء الملاحقة وسحبه لأي مكان
 	local rightQuickBtn = Instance.new("TextButton")
 	rightQuickBtn.Name = "RightQuickToggle"
-	rightQuickBtn.Size = UDim2.new(0, 88, 0, 42)
-	rightQuickBtn.Position = UDim2.new(1, -100, 0.42, 0)
+	rightQuickBtn.Size = UDim2.new(0, 92, 0, 44)
+	rightQuickBtn.Position = UDim2.new(0.84, 0, 0.45, 0)
 	rightQuickBtn.Font = Enum.Font.GothamBold
 	rightQuickBtn.TextSize = 12
 	rightQuickBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
@@ -592,9 +598,9 @@ RunService.RenderStepped:Connect(function()
 	if shouldChaseNow then
 		local targetRoot = getNearestValidTargetRoot(root)
 		if targetRoot then
-			local blockedAbove = isBlockedAboveOrAhead(char, root, targetRoot)
-			if not blockedAbove then
-				focusCameraOnTarget(root, targetRoot)
+			local openArea = isOpenAreaToTarget(char, root, targetRoot)
+			if openArea then
+				focusCameraOnOpenTarget(root, targetRoot)
 			else
 				setNormalCamera()
 			end
