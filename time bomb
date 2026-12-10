@@ -22,6 +22,8 @@ local STATE = {
 local uiRefs = {}
 local spinPhase = 0
 local baseForwardLook = nil
+local cachedNavDir = nil
+local cachedNavUntil = 0
 
 local function getUiParent()
 	local ok, result = pcall(function()
@@ -77,6 +79,8 @@ local function hardStopChaseAndSpin()
 	STATE.AutoChaseAndSpinEnabled = false
 	baseForwardLook = nil
 	spinPhase = 0
+	cachedNavDir = nil
+	cachedNavUntil = 0
 
 	setNormalCamera()
 
@@ -84,6 +88,7 @@ local function hardStopChaseAndSpin()
 	if hum then
 		hum.AutoRotate = true
 		hum.Jump = false
+		hum:Move(Vector3.zero, false)
 	end
 	if root then
 		local lookFlat = Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
@@ -268,12 +273,14 @@ local function getBombRemainingSeconds(char)
 	return nil
 end
 
-local function isBombTimeFiveOrLess(char)
+local function shouldChaseNow(char)
+	if not STATE.AutoChaseAndSpinEnabled or not char then return false end
+	if not hasBombInHand(char) then return false end
 	local remaining = getBombRemainingSeconds(char)
 	if remaining ~= nil then
 		return remaining <= STATE.MaxBombTimer and remaining > 0
 	end
-	return false
+	return true
 end
 
 local function canTriggerSpinNow(char)
@@ -310,6 +317,52 @@ local function getNearestValidTargetRoot(myRoot)
 	end
 
 	return nearestRoot
+end
+
+local function findChaseDirection(char, root, targetRoot)
+	local now = os.clock()
+	if cachedNavDir and now < cachedNavUntil then
+		return cachedNavDir
+	end
+
+	local toGoal = targetRoot.Position - root.Position
+	local flatDir = Vector3.new(toGoal.X, 0, toGoal.Z)
+	if flatDir.Magnitude < 0.2 then
+		return Vector3.zero
+	end
+	local baseDir = flatDir.Unit
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	rayParams.FilterDescendantsInstances = { char, targetRoot.Parent }
+
+	local angles = { 0, 0.4, -0.4, 0.85, -0.85, 1.35, -1.35 }
+	local bestDir = baseDir
+	local bestScore = -math.huge
+
+	for _, ang in ipairs(angles) do
+		local candDir = (CFrame.Angles(0, ang, 0) * baseDir).Unit
+		local wallHit = workspace:Raycast(root.Position + Vector3.new(0, 0.4, 0), candDir * 4.5, rayParams)
+		local floorProbe = root.Position + (candDir * 4.0) + Vector3.new(0, 1.0, 0)
+		local floorHit = workspace:Raycast(floorProbe, Vector3.new(0, -6.0, 0), rayParams)
+
+		local score = candDir:Dot(baseDir) * 10
+		if wallHit then
+			score = score - 12
+		end
+		if not floorHit then
+			score = score - 14
+		end
+
+		if score > bestScore then
+			bestScore = score
+			bestDir = candDir
+		end
+	end
+
+	cachedNavDir = bestDir
+	cachedNavUntil = now + 0.14
+	return bestDir
 end
 
 local function focusCameraOnTarget(myRoot, targetRoot)
@@ -513,7 +566,7 @@ local function buildUI()
 	hintLabel.TextSize = 11
 	hintLabel.TextWrapped = true
 	hintLabel.TextXAlignment = Enum.TextXAlignment.Right
-	hintLabel.Text = "تحكمك بالمشي مفتوح دائماً — كاميرا هدف عند 5ث — Spin (3ث/سرعة 24)"
+	hintLabel.Text = "ملاحقة حقيقية عند 5ث أو أقل — Spin (3ث/سرعة 24) — تحكمك شغال دائماً"
 	hintLabel.Parent = contentFrame
 
 	local function commitSpinSpeed()
@@ -589,6 +642,8 @@ buildUI()
 player.CharacterAdded:Connect(function(newChar)
 	baseForwardLook = nil
 	spinPhase = 0
+	cachedNavDir = nil
+	cachedNavUntil = 0
 	local hum = newChar:WaitForChild("Humanoid", 10)
 	if hum then
 		hum.AutoRotate = true
@@ -625,14 +680,18 @@ RunService.RenderStepped:Connect(function(dt)
 		return
 	end
 
-	local holdingBomb = hasBombInHand(char)
-	local targetActive = holdingBomb and isBombTimeFiveOrLess(char)
+	local chaseActive = shouldChaseNow(char)
 	local spinActiveNow = canTriggerSpinNow(char)
 
-	if targetActive then
+	if chaseActive then
 		local targetRoot = getNearestValidTargetRoot(root)
 		if targetRoot then
 			focusCameraOnTarget(root, targetRoot)
+			local navDir = findChaseDirection(char, root, targetRoot)
+			if navDir.Magnitude > 0.1 then
+				hum.AutoRotate = not spinActiveNow
+				hum:Move(navDir.Unit, false)
+			end
 		else
 			setNormalCamera()
 		end
