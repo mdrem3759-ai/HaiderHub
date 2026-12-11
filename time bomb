@@ -1,7 +1,7 @@
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local CoreGui = game:GetService("CoreGui")
-local UserInputService = game:GetService("UserInputService")
+local TextChatService = game:GetService("TextChatService")
 
 local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
@@ -9,20 +9,21 @@ local camera = workspace.CurrentCamera
 local STATE = {
 	AutoChaseAndSpinEnabled = false,
 	HideBombVisualEnabled = false,
+	TransparentGhostEnabled = false,
+	ChatWindowEnabled = false,
 	IpadViewEnabled = false,
 	IpadFOV = 95,
 	DefaultFOV = 70,
 	MaxBombTimer = 5,
 	MaxSpinBombTimer = 3,
-	MaxVerticalHeightDiff = 2.2,
+	MaxVerticalHeightDiff = 2.0,
 	MaxClimbReachHeight = 35,
-	MaxChaseDistance = 120,
+	MaxChaseDistance = 85,
 	CameraPullBack = 16.5,
 	CameraLift = 6.2,
 	SpinSpeed = 24,
 	MaxFrontSwingDeg = 42,
-	JumpAssistEnabled = true,
-	ColorRefreshInterval = 1.0
+	GhostTransparency = 0.88
 }
 
 local uiRefs = {}
@@ -33,10 +34,10 @@ local cachedNavUntil = 0
 local cachedClimbPoint = nil
 local cachedClimbUntil = 0
 local lastJumpTime = 0
-local lastColorRefresh = 0
+local lastEdgeAssistTime = 0
 local hiddenBombParts = {}
-local playerHighlights = {}
-local manualJumpRequested = false
+local ghostSavedParts = {}
+local chatConnections = {}
 
 local function getUiParent()
 	local ok, result = pcall(function()
@@ -116,6 +117,37 @@ local function hardStopChaseAndSpin()
 	end
 end
 
+local function restoreGhostTransparency()
+	for part, oldTrans in pairs(ghostSavedParts) do
+		if part and part.Parent then
+			pcall(function()
+				part.Transparency = oldTrans
+			end)
+		end
+	end
+	ghostSavedParts = {}
+end
+
+local function applyGhostTransparency(char)
+	if not STATE.TransparentGhostEnabled or not char then
+		restoreGhostTransparency()
+		return
+	end
+
+	for _, desc in ipairs(char:GetDescendants()) do
+		if desc:IsA("BasePart") and desc.Name ~= "HumanoidRootPart" then
+			if not hiddenBombParts[desc] and ghostSavedParts[desc] == nil then
+				ghostSavedParts[desc] = desc.Transparency
+			end
+			if not hiddenBombParts[desc] then
+				pcall(function()
+					desc.Transparency = math.max(ghostSavedParts[desc] or 0, STATE.GhostTransparency)
+				end)
+			end
+		end
+	end
+end
+
 local function isGreenColor(col)
 	if typeof(col) ~= "Color3" then return false end
 	local r, g, b = col.R, col.G, col.B
@@ -126,7 +158,7 @@ local function hasGreenTeamVisual(char)
 	if not char then return false end
 
 	for _, desc in ipairs(char:GetDescendants()) do
-		if desc:IsA("Highlight") and desc.Name ~= "HaiderRoleHighlight" then
+		if desc:IsA("Highlight") then
 			if desc.Enabled and (isGreenColor(desc.FillColor) or isGreenColor(desc.OutlineColor)) then
 				return true
 			end
@@ -164,114 +196,6 @@ local function isSameTeam(otherPlayer, otherChar)
 		return true
 	end
 	return false
-end
-
-local function getMatchTag(obj)
-	if not obj then return nil end
-	for _, attrName in ipairs({ "MatchId", "GameId", "ArenaId", "RoundId", "RoomId", "Match", "Arena", "ServerMatch" }) do
-		local val = obj:GetAttribute(attrName)
-		if val ~= nil and tostring(val) ~= "" then
-			return tostring(val)
-		end
-	end
-	return nil
-end
-
-local function isInSameMatchAsMe(otherPlayer, otherChar, otherHum, otherRoot, myChar, myRoot)
-	if not otherPlayer or not otherChar or not otherHum or not otherRoot then
-		return false
-	end
-	if otherHum.Health <= 0 or otherHum.Sit or otherHum.PlatformStand or otherRoot.Anchored then
-		return false
-	end
-
-	if otherChar:GetAttribute("Lobby") == true or otherChar:GetAttribute("Spectating") == true or otherChar:GetAttribute("OutOfGame") == true or otherChar:GetAttribute("InRound") == false then
-		return false
-	end
-	if otherPlayer:GetAttribute("Lobby") == true or otherPlayer:GetAttribute("Spectating") == true or otherPlayer:GetAttribute("InRound") == false then
-		return false
-	end
-
-	local myMatchTag = getMatchTag(myChar) or getMatchTag(player)
-	local otherMatchTag = getMatchTag(otherChar) or getMatchTag(otherPlayer)
-	if myMatchTag and otherMatchTag and myMatchTag ~= otherMatchTag then
-		return false
-	end
-
-	if myRoot then
-		local flatDist = Vector2.new(otherRoot.Position.X - myRoot.Position.X, otherRoot.Position.Z - myRoot.Position.Z).Magnitude
-		if flatDist > STATE.MaxChaseDistance then
-			return false
-		end
-
-		local heightDiff = otherRoot.Position.Y - myRoot.Position.Y
-		if heightDiff > STATE.MaxClimbReachHeight or heightDiff < -25 then
-			return false
-		end
-	end
-
-	return true
-end
-
-local function classifyPlayerRole(otherPlayer, otherChar, otherHum, otherRoot, myChar, myRoot)
-	if isSameTeam(otherPlayer, otherChar) then
-		return "Green"
-	end
-
-	if isInSameMatchAsMe(otherPlayer, otherChar, otherHum, otherRoot, myChar, myRoot) then
-		return "Red"
-	end
-
-	return "Blue"
-end
-
-local function updateRoleHighlights(myChar, myRoot)
-	local activePlayers = {}
-	for _, otherPlayer in ipairs(Players:GetPlayers()) do
-		if otherPlayer ~= player then
-			activePlayers[otherPlayer] = true
-			local char = otherPlayer.Character
-			local _, hum, root = getCharacterData(char)
-			local hl = playerHighlights[otherPlayer]
-
-			if char and (hum or root) then
-				if not hl or not hl.Parent then
-					hl = Instance.new("Highlight")
-					hl.Name = "HaiderRoleHighlight"
-					hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-					hl.FillTransparency = 0.45
-					hl.OutlineTransparency = 0.05
-					playerHighlights[otherPlayer] = hl
-				end
-				hl.Adornee = char
-				hl.Parent = char
-
-				local role = classifyPlayerRole(otherPlayer, char, hum, root, myChar, myRoot)
-				if role == "Green" then
-					hl.FillColor = Color3.fromRGB(45, 215, 95)
-					hl.OutlineColor = Color3.fromRGB(20, 140, 55)
-				elseif role == "Blue" then
-					hl.FillColor = Color3.fromRGB(55, 145, 255)
-					hl.OutlineColor = Color3.fromRGB(25, 85, 195)
-				else
-					hl.FillColor = Color3.fromRGB(235, 55, 55)
-					hl.OutlineColor = Color3.fromRGB(165, 20, 20)
-				end
-				hl.Enabled = true
-			elseif hl then
-				hl.Enabled = false
-			end
-		end
-	end
-
-	for p, hl in pairs(playerHighlights) do
-		if not activePlayers[p] then
-			if hl and hl.Parent then
-				hl:Destroy()
-			end
-			playerHighlights[p] = nil
-		end
-	end
 end
 
 local function isBombName(nameStr)
@@ -394,6 +318,39 @@ local function otherPlayerHasBomb(otherPlayer, otherChar)
 	return false
 end
 
+local function isPlayerInActiveMatch(otherPlayer, otherChar, otherHum, otherRoot, myRoot)
+	if not otherPlayer or not otherChar or not otherHum or not otherRoot then
+		return false
+	end
+	if otherHum.Health <= 0 then
+		return false
+	end
+	if otherHum.Sit or otherHum.PlatformStand then
+		return false
+	end
+	if otherRoot.Anchored then
+		return false
+	end
+	if otherChar:GetAttribute("Lobby") == true or otherChar:GetAttribute("Spectating") == true or otherChar:GetAttribute("OutOfGame") == true or otherChar:GetAttribute("InRound") == false then
+		return false
+	end
+	if otherPlayer:GetAttribute("Lobby") == true or otherPlayer:GetAttribute("Spectating") == true or otherPlayer:GetAttribute("InRound") == false then
+		return false
+	end
+
+	local flatDist = Vector2.new(otherRoot.Position.X - myRoot.Position.X, otherRoot.Position.Z - myRoot.Position.Z).Magnitude
+	if flatDist > STATE.MaxChaseDistance then
+		return false
+	end
+
+	local heightDiff = otherRoot.Position.Y - myRoot.Position.Y
+	if heightDiff > STATE.MaxClimbReachHeight or heightDiff < -20 then
+		return false
+	end
+
+	return true
+end
+
 local function getBombRemainingSeconds(char)
 	if not char then return nil end
 
@@ -474,16 +431,15 @@ local function isTargetAbove(myRoot, targetRoot)
 	return (targetRoot.Position.Y - myRoot.Position.Y) > STATE.MaxVerticalHeightDiff
 end
 
-local function getNearestValidTargetRoot(myChar, myRoot)
+local function getNearestValidTargetRoot(myRoot)
 	local nearestRoot = nil
 	local shortestDist = math.huge
 
 	for _, otherPlayer in ipairs(Players:GetPlayers()) do
-		if otherPlayer ~= player and otherPlayer.Character then
-			local _, otherHum, otherRoot = getCharacterData(otherPlayer.Character)
-			if otherHum and otherRoot then
-				local role = classifyPlayerRole(otherPlayer, otherPlayer.Character, otherHum, otherRoot, myChar, myRoot)
-				if role == "Red" and not otherPlayerHasBomb(otherPlayer, otherPlayer.Character) then
+		if otherPlayer ~= player and otherPlayer.Character and not isSameTeam(otherPlayer, otherPlayer.Character) then
+			if not otherPlayerHasBomb(otherPlayer, otherPlayer.Character) then
+				local _, otherHum, otherRoot = getCharacterData(otherPlayer.Character)
+				if otherHum and otherRoot and isPlayerInActiveMatch(otherPlayer, otherPlayer.Character, otherHum, otherRoot, myRoot) then
 					local dist = (otherRoot.Position - myRoot.Position).Magnitude
 					if dist < shortestDist then
 						shortestDist = dist
@@ -497,31 +453,21 @@ local function getNearestValidTargetRoot(myChar, myRoot)
 	return nearestRoot
 end
 
-local function isClimbableWoodOrLedge(inst)
+local function isLadderOrWallPiece(inst)
 	if not inst or not inst:IsA("BasePart") then return false end
-	if not inst.CanCollide then return false end
 	local nameLower = string.lower(inst.Name)
-	local matName = string.lower(tostring(inst.Material and inst.Material.Name or ""))
-	if inst:IsA("TrussPart")
-		or string.find(nameLower, "wood") or string.find(nameLower, "plank") or string.find(nameLower, "log")
-		or string.find(nameLower, "ledge") or string.find(nameLower, "step") or string.find(nameLower, "stair")
-		or string.find(nameLower, "ladder") or string.find(nameLower, "platform") or string.find(nameLower, "beam")
-		or string.find(matName, "wood") then
-		return true
-	end
-	-- أي قطعة متوسطة الحجم ليست جداراً عمودياً ضخماً
-	if inst.Size.Y <= 4.5 and math.max(inst.Size.X, inst.Size.Z) <= 24 then
+	if inst:IsA("TrussPart") or string.find(nameLower, "ladder") or string.find(nameLower, "stair") or string.find(nameLower, "step") or string.find(nameLower, "wall") or string.find(nameLower, "ledge") or string.find(nameLower, "part") then
 		return true
 	end
 	return false
 end
 
 local function isOpenAreaAbove(pos, rayParams)
-	local ceilingHit = workspace:Raycast(pos + Vector3.new(0, 0.5, 0), Vector3.new(0, 9.0, 0), rayParams)
+	local ceilingHit = workspace:Raycast(pos + Vector3.new(0, 0.5, 0), Vector3.new(0, 10.0, 0), rayParams)
 	return ceilingHit == nil
 end
 
-local function findWoodOrLedgeClimbSpot(char, root, targetRoot)
+local function findClimbOrLadderSpot(char, root, targetRoot)
 	local now = os.clock()
 	if cachedClimbPoint and now < cachedClimbUntil then
 		return cachedClimbPoint
@@ -540,18 +486,20 @@ local function findWoodOrLedgeClimbSpot(char, root, targetRoot)
 	for i = -10, 10 do
 		local ang = baseAngle + (i * 0.25)
 		local dir = Vector3.new(math.sin(ang), 0, math.cos(ang)).Unit
-		for dist = 2.5, 18.0, 2.2 do
+		for dist = 3.0, 20.0, 2.5 do
 			local probePos = root.Position + (dir * dist)
-			local pieceHit = workspace:Raycast(probePos + Vector3.new(0, 0.2, 0), dir * 2.5, rayParams)
-			local topHit = workspace:Raycast(probePos + (dir * 2.0) + Vector3.new(0, 10.0, 0), Vector3.new(0, -13.0, 0), rayParams)
+			local wallOrStepHit = workspace:Raycast(probePos + Vector3.new(0, 0.2, 0), dir * 2.5, rayParams)
+			local topHit = workspace:Raycast(probePos + (dir * 2.0) + Vector3.new(0, 12.0, 0), Vector3.new(0, -15.0, 0), rayParams)
 
-			if topHit and topHit.Position.Y > (root.Position.Y + 1.0) and topHit.Position.Y <= (targetRoot.Position.Y + 1.2) then
+			if topHit and topHit.Position.Y > (root.Position.Y + 1.0) and topHit.Position.Y <= (targetRoot.Position.Y + 3.5) then
 				if isOpenAreaAbove(topHit.Position, rayParams) then
-					local climbCandidate = topHit.Position + Vector3.new(0, 2.0, 0)
-					local distToTarget = (targetRoot.Position - climbCandidate).Magnitude
+					local climbCandidate = topHit.Position + Vector3.new(0, 2.2, 0)
+					local toTargetFromSpot = targetRoot.Position - climbCandidate
+					local sideBlocked = workspace:Raycast(climbCandidate, toTargetFromSpot, rayParams)
+					local distToTarget = toTargetFromSpot.Magnitude
 					local distFromMe = (climbCandidate - root.Position).Magnitude
-					local isWoodBonus = ((pieceHit and isClimbableWoodOrLedge(pieceHit.Instance)) or isClimbableWoodOrLedge(topHit.Instance)) and 14 or 0
-					local score = isWoodBonus - (distToTarget * 0.55) - (distFromMe * 0.2)
+					local bonus = ((wallOrStepHit and isLadderOrWallPiece(wallOrStepHit.Instance)) and 8 or 0) + (not sideBlocked and 8 or -4)
+					local score = bonus - (distToTarget * 0.6) - (distFromMe * 0.2)
 					if score > bestScore then
 						bestScore = score
 						bestPoint = climbCandidate
@@ -601,7 +549,7 @@ local function findChaseDirection(char, root, targetRoot)
 
 	local goalPos = targetRoot.Position
 	if isTargetAbove(root, targetRoot) then
-		local climbSpot = findWoodOrLedgeClimbSpot(char, root, targetRoot)
+		local climbSpot = findClimbOrLadderSpot(char, root, targetRoot)
 		if climbSpot then
 			local distToClimb = (climbSpot - root.Position).Magnitude
 			local distToTarget = (targetRoot.Position - root.Position).Magnitude
@@ -627,7 +575,7 @@ local function findChaseDirection(char, root, targetRoot)
 	rayParams.FilterDescendantsInstances = { char, targetRoot.Parent }
 
 	local directObstacle = workspace:Raycast(root.Position + Vector3.new(0, 0.4, 0), baseDir * math.min(flatDir.Magnitude, 8.5), rayParams)
-	if directObstacle and not isClimbableWoodOrLedge(directObstacle.Instance) then
+	if directObstacle and not isLadderOrWallPiece(directObstacle.Instance) then
 		local flankDir = findSideOpenFlankDir(char, root, targetRoot, baseDir, rayParams)
 		if flankDir then
 			cachedNavDir = flankDir
@@ -645,13 +593,17 @@ local function findChaseDirection(char, root, targetRoot)
 		local wallHit = workspace:Raycast(root.Position + Vector3.new(0, 0.4, 0), candDir * 5.0, rayParams)
 		local floorProbe = root.Position + (candDir * 4.5) + Vector3.new(0, 1.0, 0)
 		local floorHit = workspace:Raycast(floorProbe, Vector3.new(0, -6.5, 0), rayParams)
+		local openTop = isOpenAreaAbove(floorProbe, rayParams)
 
 		local score = candDir:Dot(baseDir) * 10
 		if wallHit then
-			score = score - (isClimbableWoodOrLedge(wallHit.Instance) and 1 or 12)
+			score = score - (isLadderOrWallPiece(wallHit.Instance) and 2 or 12)
 		end
 		if not floorHit then
 			score = score - 12
+		end
+		if isTargetAbove(root, targetRoot) and not openTop then
+			score = score - 10
 		end
 
 		if score > bestScore then
@@ -665,63 +617,101 @@ local function findChaseDirection(char, root, targetRoot)
 	return bestDir
 end
 
--- يمنع القفز فوق رأس الخصم ويحصر القفز فقط عند وجود خشب/حافة صاعدة أو فجوة حافة-إلى-حافة
-local function detectEdgeToEdgeAndWoodJump(char, hum, root, moveDir, targetRoot)
-	if not STATE.JumpAssistEnabled or not hum or not root then return nil end
-	if (os.clock() - lastJumpTime) < 0.38 then return nil end
+-- مساعدة ذكية للقفز من حافة إلى حافة من أول قفزة وبشكل طبيعي وآمن
+local function applyEdgeToEdgeJumpAssist(char, hum, root, moveDir, targetRoot)
+	if not char or not hum or not root then return false end
 
-	-- منع القفز إذا كنت قريباً أفقياً من الخصم أو فوق رأسه حتى لا يقفز فوق رأسه
-	if targetRoot then
-		local flatToTarget = Vector2.new(targetRoot.Position.X - root.Position.X, targetRoot.Position.Z - root.Position.Z).Magnitude
-		if flatToTarget < 6.5 then
-			return nil
-		end
-		if root.Position.Y >= (targetRoot.Position.Y + 1.2) then
-			return nil
-		end
+	local now = os.clock()
+	if (now - lastEdgeAssistTime) < 0.28 then
+		return false
+	end
+
+	local dirFlat = Vector3.new(moveDir.X, 0, moveDir.Z)
+	if dirFlat.Magnitude < 0.12 and hum.MoveDirection.Magnitude > 0.12 then
+		dirFlat = Vector3.new(hum.MoveDirection.X, 0, hum.MoveDirection.Z)
+	end
+	if dirFlat.Magnitude < 0.12 then
+		dirFlat = Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
+	end
+	if dirFlat.Magnitude < 0.12 then return false end
+	local dirUnit = dirFlat.Unit
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	rayParams.FilterDescendantsInstances = targetRoot and { char, targetRoot.Parent } or { char }
+
+	local footPos = root.Position - Vector3.new(0, 2.4, 0)
+	local underFoot = workspace:Raycast(footPos + Vector3.new(0, 0.3, 0), Vector3.new(0, -1.6, 0), rayParams)
+	local aheadDropProbe = root.Position + (dirUnit * 3.2)
+	local aheadFloor = workspace:Raycast(aheadDropProbe, Vector3.new(0, -5.5, 0), rayParams)
+
+	-- فحص حافة مقابلة أو منصة أمامك يمكن القفز إليها
+	local edgeTargetHit = workspace:Raycast(root.Position + (dirUnit * 5.5) + Vector3.new(0, 5.5, 0), Vector3.new(0, -9.5, 0), rayParams)
+	local hasOppositeLedge = edgeTargetHit and (edgeTargetHit.Position.Y >= (footPos.Y - 1.2)) and (edgeTargetHit.Position.Y <= (footPos.Y + 9.5))
+
+	local isNearEdge = (underFoot ~= nil and aheadFloor == nil) or hasOppositeLedge
+	local state = hum:GetState()
+	local isAirborne = (state == Enum.HumanoidStateType.Jumping or state == Enum.HumanoidStateType.Freefall)
+
+	if isNearEdge and not isAirborne and isOpenAreaAbove(root.Position + (dirUnit * 1.5), rayParams) then
+		lastEdgeAssistTime = now
+		lastJumpTime = now
+		hum.Jump = true
+		pcall(function()
+			hum:ChangeState(Enum.HumanoidStateType.Jumping)
+		end)
+
+		local heightNeeded = hasOppositeLedge and math.max(0, edgeTargetHit.Position.Y - footPos.Y) or 2.5
+		local upBoost = math.clamp(14 + (heightNeeded * 1.4), 14, 26)
+		local forwardBoost = math.clamp(hum.WalkSpeed * 1.15, 18, 34)
+		local currentVel = root.AssemblyLinearVelocity
+		root.AssemblyLinearVelocity = Vector3.new(
+			dirUnit.X * forwardBoost,
+			math.max(currentVel.Y, upBoost),
+			dirUnit.Z * forwardBoost
+		)
+		return true
+	end
+
+	return false
+end
+
+local function shouldJumpToClimbOrClear(char, hum, root, moveDir, targetRoot)
+	if not hum or not root or not targetRoot then return false end
+
+	if (os.clock() - lastJumpTime) < 0.34 then
+		return false
 	end
 
 	local flatDir = Vector3.new(moveDir.X, 0, moveDir.Z)
 	if flatDir.Magnitude < 0.15 then
-		if hum.MoveDirection.Magnitude > 0.15 then
-			flatDir = Vector3.new(hum.MoveDirection.X, 0, hum.MoveDirection.Z)
-		elseif targetRoot then
-			local toTarget = Vector3.new(targetRoot.Position.X - root.Position.X, 0, targetRoot.Position.Z - root.Position.Z)
-			if toTarget.Magnitude > 0.2 then
-				flatDir = toTarget
-			else
-				return nil
-			end
+		local toTarget = Vector3.new(targetRoot.Position.X - root.Position.X, 0, targetRoot.Position.Z - root.Position.Z)
+		if toTarget.Magnitude > 0.2 then
+			flatDir = toTarget.Unit
 		else
-			return nil
+			return false
 		end
 	end
 	local dirUnit = flatDir.Unit
 
 	local rayParams = RaycastParams.new()
 	rayParams.FilterType = Enum.RaycastFilterType.Exclude
-	rayParams.FilterDescendantsInstances = targetRoot and { char, targetRoot.Parent } or { char }
+	rayParams.FilterDescendantsInstances = { char, targetRoot.Parent }
 
-	-- 1) فجوة من حافة إلى حافة: حافة أمامك مع فجوة ثم سطح/حافة مقابلة
-	local nearFloor = workspace:Raycast(root.Position + (dirUnit * 2.0), Vector3.new(0, -5.0, 0), rayParams)
-	local gapMidFloor = workspace:Raycast(root.Position + (dirUnit * 4.5) + Vector3.new(0, 1.2, 0), Vector3.new(0, -8.0, 0), rayParams)
-	local farEdgeFloor = workspace:Raycast(root.Position + (dirUnit * 7.8) + Vector3.new(0, 2.5, 0), Vector3.new(0, -9.5, 0), rayParams)
-
-	local gapEdgeToEdge = (not nearFloor or not gapMidFloor) and (farEdgeFloor ~= nil)
-		and isOpenAreaAbove(root.Position + (dirUnit * 3.0), rayParams)
-		and (not targetRoot or farEdgeFloor.Position.Y <= (targetRoot.Position.Y + 1.2))
-
-	-- 2) صعود فوق قطعة خشب أو حافة أو بروز منخفض أمامك
-	local lowHit = workspace:Raycast(root.Position - Vector3.new(0, 1.1, 0), dirUnit * 3.8, rayParams)
-	local highHit = workspace:Raycast(root.Position + Vector3.new(0, 2.5, 0), dirUnit * 3.8, rayParams)
-	local woodOrLedgeStep = lowHit and not highHit and isClimbableWoodOrLedge(lowHit.Instance)
-		and isOpenAreaAbove(root.Position + (dirUnit * 2.5), rayParams)
-
-	if gapEdgeToEdge or woodOrLedgeStep then
-		return dirUnit
+	if isTargetAbove(root, targetRoot) and isOpenAreaAbove(root.Position, rayParams) then
+		return true
 	end
 
-	return nil
+	local lowOrigin = root.Position - Vector3.new(0, 1.2, 0)
+	local lowHit = workspace:Raycast(lowOrigin, dirUnit * 4.2, rayParams)
+	local highOrigin = root.Position + Vector3.new(0, 2.2, 0)
+	local highHit = workspace:Raycast(highOrigin, dirUnit * 4.2, rayParams)
+
+	if lowHit and not highHit and isOpenAreaAbove(root.Position + (dirUnit * 2.5), rayParams) then
+		return true
+	end
+
+	return false
 end
 
 local function focusCameraOnTarget(myRoot, targetRoot)
@@ -769,6 +759,66 @@ local function applyLimitedFrontSpinWhileMoving(hum, root, dt)
 	root.CFrame = targetCFrame
 end
 
+local function bindChatFeed(appendLine)
+	for _, conn in ipairs(chatConnections) do
+		pcall(function()
+			conn:Disconnect()
+		end)
+	end
+	chatConnections = {}
+
+	local okTextChat, textChannels = pcall(function()
+		return TextChatService:WaitForChild("TextChannels", 5)
+	end)
+	if okTextChat and textChannels then
+		for _, ch in ipairs(textChannels:GetChildren()) do
+			if ch:IsA("TextChannel") then
+				table.insert(chatConnections, ch.MessageReceived:Connect(function(msg)
+					local sender = msg.TextSource and msg.TextSource.Name or "System"
+					appendLine(sender .. ": " .. tostring(msg.Text or ""))
+				end))
+			end
+		end
+		table.insert(chatConnections, textChannels.ChildAdded:Connect(function(ch)
+			if ch:IsA("TextChannel") then
+				table.insert(chatConnections, ch.MessageReceived:Connect(function(msg)
+					local sender = msg.TextSource and msg.TextSource.Name or "System"
+					appendLine(sender .. ": " .. tostring(msg.Text or ""))
+				end))
+			end
+		end))
+	end
+
+	for _, plr in ipairs(Players:GetPlayers()) do
+		table.insert(chatConnections, plr.Chatted:Connect(function(msgText)
+			appendLine(plr.DisplayName .. ": " .. tostring(msgText or ""))
+		end))
+	end
+
+	table.insert(chatConnections, Players.PlayerAdded:Connect(function(plr)
+		table.insert(chatConnections, plr.Chatted:Connect(function(msgText)
+			appendLine(plr.DisplayName .. ": " .. tostring(msgText or ""))
+		end))
+	end))
+end
+
+local function sendRobloxChatMessage(textToSend)
+	local trimmed = string.match(tostring(textToSend or ""), "^%s*(.-)%s*$")
+	if not trimmed or trimmed == "" then return end
+
+	local sent = false
+	pcall(function()
+		local rbGeneral = TextChatService:FindFirstChild("TextChannels") and TextChatService.TextChannels:FindFirstChild("RBXGeneral")
+		if rbGeneral and rbGeneral:IsA("TextChannel") then
+			rbGeneral:SendAsync(trimmed)
+			sent = true
+		end
+	end)
+	if not sent and uiRefs.appendChatLine then
+		uiRefs.appendChatLine(player.DisplayName .. ": " .. trimmed)
+	end
+end
+
 local function buildUI()
 	local parentGui = getUiParent()
 	local existing = parentGui:FindFirstChild("HaiderSgarTimeBombGui")
@@ -803,13 +853,13 @@ local function buildUI()
 	rightStroke.Thickness = 1.5
 	rightStroke.Parent = rightQuickBtn
 
-	local panelWidth = 460
-	local panelHeight = 292
+	local panelWidth = 468
+	local panelHeight = 356
 
 	local mainFrame = Instance.new("Frame")
 	mainFrame.Name = "MainPanel"
 	mainFrame.Size = UDim2.new(0, panelWidth, 0, panelHeight)
-	mainFrame.Position = UDim2.new(0.02, 0, 0.12, 0)
+	mainFrame.Position = UDim2.new(0.02, 0, 0.10, 0)
 	mainFrame.BackgroundColor3 = Color3.fromRGB(16, 22, 42)
 	mainFrame.BorderSizePixel = 0
 	mainFrame.Active = true
@@ -852,7 +902,7 @@ local function buildUI()
 	contentFrame.Parent = mainFrame
 
 	local chaseSpinBtn = Instance.new("TextButton")
-	chaseSpinBtn.Size = UDim2.new(1, 0, 0, 40)
+	chaseSpinBtn.Size = UDim2.new(1, 0, 0, 38)
 	chaseSpinBtn.Position = UDim2.new(0, 0, 0, 0)
 	chaseSpinBtn.Font = Enum.Font.GothamBold
 	chaseSpinBtn.TextSize = 13
@@ -861,8 +911,8 @@ local function buildUI()
 	Instance.new("UICorner", chaseSpinBtn).CornerRadius = UDim.new(0, 10)
 
 	local spinSpeedRow = Instance.new("Frame")
-	spinSpeedRow.Size = UDim2.new(1, 0, 0, 40)
-	spinSpeedRow.Position = UDim2.new(0, 0, 0, 48)
+	spinSpeedRow.Size = UDim2.new(1, 0, 0, 38)
+	spinSpeedRow.Position = UDim2.new(0, 0, 0, 44)
 	spinSpeedRow.BackgroundTransparency = 1
 	spinSpeedRow.Parent = contentFrame
 
@@ -890,17 +940,35 @@ local function buildUI()
 	Instance.new("UICorner", applySpinSpeedBtn).CornerRadius = UDim.new(0, 10)
 
 	local hideBombBtn = Instance.new("TextButton")
-	hideBombBtn.Size = UDim2.new(1, 0, 0, 40)
-	hideBombBtn.Position = UDim2.new(0, 0, 0, 96)
+	hideBombBtn.Size = UDim2.new(0.50, -4, 0, 38)
+	hideBombBtn.Position = UDim2.new(0, 0, 0, 88)
 	hideBombBtn.Font = Enum.Font.GothamBold
-	hideBombBtn.TextSize = 13
+	hideBombBtn.TextSize = 12
 	hideBombBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 	hideBombBtn.Parent = contentFrame
 	Instance.new("UICorner", hideBombBtn).CornerRadius = UDim.new(0, 10)
 
+	local ghostBtn = Instance.new("TextButton")
+	ghostBtn.Size = UDim2.new(0.50, -4, 0, 38)
+	ghostBtn.Position = UDim2.new(0.50, 4, 0, 88)
+	ghostBtn.Font = Enum.Font.GothamBold
+	ghostBtn.TextSize = 12
+	ghostBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	ghostBtn.Parent = contentFrame
+	Instance.new("UICorner", ghostBtn).CornerRadius = UDim.new(0, 10)
+
+	local chatToggleBtn = Instance.new("TextButton")
+	chatToggleBtn.Size = UDim2.new(1, 0, 0, 38)
+	chatToggleBtn.Position = UDim2.new(0, 0, 0, 132)
+	chatToggleBtn.Font = Enum.Font.GothamBold
+	chatToggleBtn.TextSize = 13
+	chatToggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	chatToggleBtn.Parent = contentFrame
+	Instance.new("UICorner", chatToggleBtn).CornerRadius = UDim.new(0, 10)
+
 	local ipadRow = Instance.new("Frame")
-	ipadRow.Size = UDim2.new(1, 0, 0, 40)
-	ipadRow.Position = UDim2.new(0, 0, 0, 144)
+	ipadRow.Size = UDim2.new(1, 0, 0, 38)
+	ipadRow.Position = UDim2.new(0, 0, 0, 176)
 	ipadRow.BackgroundTransparency = 1
 	ipadRow.Parent = contentFrame
 
@@ -926,16 +994,122 @@ local function buildUI()
 	Instance.new("UICorner", fovInput).CornerRadius = UDim.new(0, 10)
 
 	local hintLabel = Instance.new("TextLabel")
-	hintLabel.Size = UDim2.new(1, 0, 0, 42)
-	hintLabel.Position = UDim2.new(0, 0, 0, 192)
+	hintLabel.Size = UDim2.new(1, 0, 0, 76)
+	hintLabel.Position = UDim2.new(0, 0, 0, 222)
 	hintLabel.BackgroundTransparency = 1
 	hintLabel.TextColor3 = Color3.fromRGB(205, 218, 245)
 	hintLabel.Font = Enum.Font.Gotham
 	hintLabel.TextSize = 11
 	hintLabel.TextWrapped = true
 	hintLabel.TextXAlignment = Enum.TextXAlignment.Right
-	hintLabel.Text = "صعود فوق الخشب/الحواف فقط + بدون قفز فوق الرأس — ألوان كل 1ث"
+	hintLabel.Text = "مساعدة قفز من حافة إلى حافة من أول قفزة + شات روبلوكس متوسط + شفاف جداً بدون باند"
 	hintLabel.Parent = contentFrame
+
+	-- نافذة شات بتصميم قريب من شات روبلوكس بحجم بين الصغير والمتوسط
+	local chatBoxFrame = Instance.new("Frame")
+	chatBoxFrame.Name = "RobloxStyleChatFrame"
+	chatBoxFrame.Size = UDim2.new(0, 290, 0, 185)
+	chatBoxFrame.Position = UDim2.new(0.03, 0, 0.56, 0)
+	chatBoxFrame.BackgroundColor3 = Color3.fromRGB(20, 24, 34)
+	chatBoxFrame.BackgroundTransparency = 0.14
+	chatBoxFrame.BorderSizePixel = 0
+	chatBoxFrame.Visible = STATE.ChatWindowEnabled
+	chatBoxFrame.Active = true
+	chatBoxFrame.Draggable = true
+	chatBoxFrame.Parent = gui
+	Instance.new("UICorner", chatBoxFrame).CornerRadius = UDim.new(0, 10)
+
+	local chatStroke = Instance.new("UIStroke")
+	chatStroke.Color = Color3.fromRGB(95, 115, 155)
+	chatStroke.Thickness = 1.2
+	chatStroke.Parent = chatBoxFrame
+
+	local chatHeader = Instance.new("TextLabel")
+	chatHeader.Size = UDim2.new(1, -16, 0, 24)
+	chatHeader.Position = UDim2.new(0, 8, 0, 2)
+	chatHeader.BackgroundTransparency = 1
+	chatHeader.Text = "Chat"
+	chatHeader.TextColor3 = Color3.fromRGB(225, 232, 248)
+	chatHeader.Font = Enum.Font.GothamBold
+	chatHeader.TextSize = 12
+	chatHeader.TextXAlignment = Enum.TextXAlignment.Left
+	chatHeader.Parent = chatBoxFrame
+
+	local chatScroll = Instance.new("ScrollingFrame")
+	chatScroll.Size = UDim2.new(1, -12, 1, -62)
+	chatScroll.Position = UDim2.new(0, 6, 0, 26)
+	chatScroll.BackgroundColor3 = Color3.fromRGB(14, 17, 25)
+	chatScroll.BackgroundTransparency = 0.35
+	chatScroll.BorderSizePixel = 0
+	chatScroll.ScrollBarThickness = 3
+	chatScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+	chatScroll.Parent = chatBoxFrame
+	Instance.new("UICorner", chatScroll).CornerRadius = UDim.new(0, 7)
+
+	local chatListLayout = Instance.new("UIListLayout")
+	chatListLayout.Padding = UDim.new(0, 3)
+	chatListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	chatListLayout.Parent = chatScroll
+
+	local chatInput = Instance.new("TextBox")
+	chatInput.Size = UDim2.new(1, -68, 0, 26)
+	chatInput.Position = UDim2.new(0, 6, 1, -32)
+	chatInput.BackgroundColor3 = Color3.fromRGB(30, 36, 52)
+	chatInput.TextColor3 = Color3.fromRGB(255, 255, 255)
+	chatInput.PlaceholderText = "اكتب رسالة..."
+	chatInput.PlaceholderColor3 = Color3.fromRGB(150, 160, 180)
+	chatInput.Font = Enum.Font.Gotham
+	chatInput.TextSize = 11
+	chatInput.ClearTextOnFocus = false
+	chatInput.Text = ""
+	chatInput.Parent = chatBoxFrame
+	Instance.new("UICorner", chatInput).CornerRadius = UDim.new(0, 7)
+
+	local chatSendBtn = Instance.new("TextButton")
+	chatSendBtn.Size = UDim2.new(0, 54, 0, 26)
+	chatSendBtn.Position = UDim2.new(1, -60, 1, -32)
+	chatSendBtn.BackgroundColor3 = Color3.fromRGB(45, 95, 175)
+	chatSendBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	chatSendBtn.Font = Enum.Font.GothamBold
+	chatSendBtn.TextSize = 11
+	chatSendBtn.Text = "إرسال"
+	chatSendBtn.Parent = chatBoxFrame
+	Instance.new("UICorner", chatSendBtn).CornerRadius = UDim.new(0, 7)
+
+	local lineOrder = 0
+	uiRefs.appendChatLine = function(fullText)
+		lineOrder = lineOrder + 1
+		local msgLbl = Instance.new("TextLabel")
+		msgLbl.Size = UDim2.new(1, -8, 0, 18)
+		msgLbl.BackgroundTransparency = 1
+		msgLbl.Text = tostring(fullText)
+		msgLbl.TextColor3 = Color3.fromRGB(235, 240, 250)
+		msgLbl.Font = Enum.Font.Gotham
+		msgLbl.TextSize = 11
+		msgLbl.TextWrapped = true
+		msgLbl.TextXAlignment = Enum.TextXAlignment.Right
+		msgLbl.LayoutOrder = lineOrder
+		msgLbl.Parent = chatScroll
+
+		local bounds = chatListLayout.AbsoluteContentSize.Y + 8
+		chatScroll.CanvasSize = UDim2.new(0, 0, 0, bounds)
+		chatScroll.CanvasPosition = Vector2.new(0, math.max(0, bounds - chatScroll.AbsoluteWindowSize.Y))
+	end
+
+	bindChatFeed(uiRefs.appendChatLine)
+	uiRefs.appendChatLine("System: شات روبلوكس جاهز")
+
+	chatSendBtn.MouseButton1Click:Connect(function()
+		sendRobloxChatMessage(chatInput.Text)
+		chatInput.Text = ""
+	end)
+
+	chatInput.FocusLost:Connect(function(enterPressed)
+		if enterPressed and chatInput.Text ~= "" then
+			sendRobloxChatMessage(chatInput.Text)
+			chatInput.Text = ""
+		end
+	end)
 
 	local function commitSpinSpeed()
 		local num = tonumber(spinSpeedInput.Text)
@@ -967,7 +1141,27 @@ local function buildUI()
 			applyBombVisualHide(char)
 		else
 			restoreBombVisuals()
+			if STATE.TransparentGhostEnabled and char then
+				applyGhostTransparency(char)
+			end
 		end
+		uiRefs.updateButtons()
+	end)
+
+	ghostBtn.MouseButton1Click:Connect(function()
+		STATE.TransparentGhostEnabled = not STATE.TransparentGhostEnabled
+		local char = getCharacterData()
+		if STATE.TransparentGhostEnabled and char then
+			applyGhostTransparency(char)
+		else
+			restoreGhostTransparency()
+		end
+		uiRefs.updateButtons()
+	end)
+
+	chatToggleBtn.MouseButton1Click:Connect(function()
+		STATE.ChatWindowEnabled = not STATE.ChatWindowEnabled
+		chatBoxFrame.Visible = STATE.ChatWindowEnabled
 		uiRefs.updateButtons()
 	end)
 
@@ -1006,12 +1200,19 @@ local function buildUI()
 		rightQuickBtn.Text = "ملاحقة+Spin : " .. (STATE.AutoChaseAndSpinEnabled and "شغال" or "مطفي")
 		rightQuickBtn.BackgroundColor3 = STATE.AutoChaseAndSpinEnabled and activeColor or offColor
 
-		hideBombBtn.Text = "إخفاء القنبلة بصرياً عندك : " .. (STATE.HideBombVisualEnabled and "شغال" or "مطفي")
+		hideBombBtn.Text = "إخفاء القنبلة بصرياً : " .. (STATE.HideBombVisualEnabled and "شغال" or "مطفي")
 		hideBombBtn.BackgroundColor3 = STATE.HideBombVisualEnabled and activeColor or offColor
+
+		ghostBtn.Text = "شفاف جداً (آمن) : " .. (STATE.TransparentGhostEnabled and "شغال" or "مطفي")
+		ghostBtn.BackgroundColor3 = STATE.TransparentGhostEnabled and activeColor or offColor
+
+		chatToggleBtn.Text = "شات روبلوكس (متوسط) : " .. (STATE.ChatWindowEnabled and "شغال" or "مطفي")
+		chatToggleBtn.BackgroundColor3 = STATE.ChatWindowEnabled and activeColor or offColor
 
 		ipadBtn.Text = "شاشة الأيباد : " .. (STATE.IpadViewEnabled and "شغال" or "مطفي")
 		ipadBtn.BackgroundColor3 = STATE.IpadViewEnabled and activeColor or offColor
 
+		chatBoxFrame.Visible = STATE.ChatWindowEnabled
 		fovInput.Text = tostring(STATE.IpadFOV)
 		spinSpeedInput.Text = tostring(STATE.SpinSpeed)
 	end
@@ -1021,10 +1222,6 @@ end
 
 buildUI()
 
-UserInputService.JumpRequest:Connect(function()
-	manualJumpRequested = true
-end)
-
 player.CharacterAdded:Connect(function(newChar)
 	baseForwardLook = nil
 	spinPhase = 0
@@ -1033,6 +1230,7 @@ player.CharacterAdded:Connect(function(newChar)
 	cachedClimbPoint = nil
 	cachedClimbUntil = 0
 	hiddenBombParts = {}
+	ghostSavedParts = {}
 	local hum = newChar:WaitForChild("Humanoid", 10)
 	if hum then
 		hum.AutoRotate = true
@@ -1046,41 +1244,13 @@ player.CharacterAdded:Connect(function(newChar)
 	applyCameraFOV()
 end)
 
-Players.PlayerRemoving:Connect(function(leavingPlayer)
-	if playerHighlights[leavingPlayer] then
-		pcall(function()
-			playerHighlights[leavingPlayer]:Destroy()
-		end)
-		playerHighlights[leavingPlayer] = nil
-	end
-end)
-
-task.spawn(function()
-	while true do
-		task.wait(STATE.ColorRefreshInterval)
-		local char, _, root = getCharacterData()
-		updateRoleHighlights(char, root)
-		lastColorRefresh = os.clock()
-	end
-end)
-
 RunService.RenderStepped:Connect(function(dt)
 	local char, hum, root = getCharacterData()
 	if not char then
-		if (os.clock() - lastColorRefresh) >= STATE.ColorRefreshInterval then
-			updateRoleHighlights(nil, nil)
-			lastColorRefresh = os.clock()
-		end
-		manualJumpRequested = false
 		if camera and camera.CameraType == Enum.CameraType.Scriptable then
 			camera.CameraType = Enum.CameraType.Custom
 		end
 		return
-	end
-
-	if (os.clock() - lastColorRefresh) >= STATE.ColorRefreshInterval then
-		updateRoleHighlights(char, root)
-		lastColorRefresh = os.clock()
 	end
 
 	if STATE.HideBombVisualEnabled then
@@ -1089,54 +1259,59 @@ RunService.RenderStepped:Connect(function(dt)
 		restoreBombVisuals()
 	end
 
+	if STATE.TransparentGhostEnabled then
+		applyGhostTransparency(char)
+	else
+		restoreGhostTransparency()
+	end
+
 	if STATE.IpadViewEnabled and camera and camera.FieldOfView ~= STATE.IpadFOV then
 		camera.FieldOfView = STATE.IpadFOV
 	end
 
-	local targetRoot = nil
-	local navDir = Vector3.zero
-	local chaseActive = STATE.AutoChaseAndSpinEnabled and shouldChaseNow(char)
-	local spinActiveNow = STATE.AutoChaseAndSpinEnabled and canTriggerSpinNow(char)
-
-	if chaseActive then
-		targetRoot = getNearestValidTargetRoot(char, root)
+	-- مساعدة قفز من حافة إلى حافة من أول قفزة حتى لو كنت تتحرك يدوياً
+	local moveVectorForJump = hum.MoveDirection
+	if STATE.AutoChaseAndSpinEnabled and shouldChaseNow(char) then
+		local targetRoot = getNearestValidTargetRoot(root)
 		if targetRoot then
 			focusCameraOnTarget(root, targetRoot)
-			navDir = findChaseDirection(char, root, targetRoot)
+			local navDir = findChaseDirection(char, root, targetRoot)
 			if navDir.Magnitude > 0.1 then
-				hum.AutoRotate = not spinActiveNow
+				moveVectorForJump = navDir.Unit
+				hum.AutoRotate = not canTriggerSpinNow(char)
 				hum:Move(navDir.Unit, false)
+			end
+
+			if applyEdgeToEdgeJumpAssist(char, hum, root, moveVectorForJump, targetRoot) then
+				-- تم تنفيذ القفز والمساعدة للوصول للحافة
+			elseif shouldJumpToClimbOrClear(char, hum, root, navDir, targetRoot) then
+				lastJumpTime = os.clock()
+				hum.Jump = true
+				pcall(function()
+					hum:ChangeState(Enum.HumanoidStateType.Jumping)
+				end)
 			end
 		else
 			setNormalCamera()
 		end
-	elseif STATE.AutoChaseAndSpinEnabled then
-		setNormalCamera()
-	end
-
-	local jumpDir = detectEdgeToEdgeAndWoodJump(char, hum, root, navDir, targetRoot)
-	if jumpDir and (chaseActive or manualJumpRequested) then
-		lastJumpTime = os.clock()
-		manualJumpRequested = false
-		hum.Jump = true
-		pcall(function()
-			hum:ChangeState(Enum.HumanoidStateType.Jumping)
-		end)
-		local currentVel = root.AssemblyLinearVelocity
-		root.AssemblyLinearVelocity = Vector3.new(
-			jumpDir.X * math.max(hum.WalkSpeed * 1.1, 20),
-			math.max(currentVel.Y, hum.JumpPower > 0 and hum.JumpPower or 48),
-			jumpDir.Z * math.max(hum.WalkSpeed * 1.1, 20)
-		)
 	else
-		manualJumpRequested = false
+		if camera and camera.CameraType == Enum.CameraType.Scriptable then
+			camera.CameraType = Enum.CameraType.Custom
+		end
+		if hum and not hum.AutoRotate then
+			hum.AutoRotate = true
+		end
+		-- إذا قفزت يدوياً قرب حافة نحو حافة أخرى، يساعدك السكربت من أول قفزة
+		if hum.Jump or hum:GetState() == Enum.HumanoidStateType.Jumping then
+			applyEdgeToEdgeJumpAssist(char, hum, root, moveVectorForJump, nil)
+		end
 	end
 
-	if spinActiveNow then
+	if canTriggerSpinNow(char) then
 		applyLimitedFrontSpinWhileMoving(hum, root, dt)
 	else
 		baseForwardLook = nil
-		if STATE.AutoChaseAndSpinEnabled and hum and not hum.AutoRotate then
+		if hum and not hum.AutoRotate then
 			hum.AutoRotate = true
 		end
 	end
