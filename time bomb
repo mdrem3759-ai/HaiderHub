@@ -39,6 +39,7 @@ local cachedClimbPoint = nil
 local cachedClimbUntil = 0
 local lastJumpTime = 0
 local lastEdgeAssistTime = 0
+local climbDoubleJumpUsed = false
 local hiddenBombParts = {}
 local ghostSavedParts = {}
 local chatConnections = {}
@@ -101,6 +102,7 @@ local function hardStopChaseAndSpin()
 	cachedNavUntil = 0
 	cachedClimbPoint = nil
 	cachedClimbUntil = 0
+	climbDoubleJumpUsed = false
 
 	setNormalCamera()
 
@@ -467,7 +469,7 @@ local function isLadderOrWallPiece(inst)
 end
 
 local function isOpenAreaAbove(pos, rayParams)
-	local ceilingHit = workspace:Raycast(pos + Vector3.new(0, 0.5, 0), Vector3.new(0, 10.0, 0), rayParams)
+	local ceilingHit = workspace:Raycast(pos + Vector3.new(0, 0.5, 0), Vector3.new(0, 12.0, 0), rayParams)
 	return ceilingHit == nil
 end
 
@@ -487,23 +489,23 @@ local function findClimbOrLadderSpot(char, root, targetRoot)
 	local toTargetFlat = Vector3.new(targetRoot.Position.X - root.Position.X, 0, targetRoot.Position.Z - root.Position.Z)
 	local baseAngle = toTargetFlat.Magnitude > 0.2 and math.atan2(toTargetFlat.X, toTargetFlat.Z) or 0
 
-	for i = -10, 10 do
-		local ang = baseAngle + (i * 0.25)
+	for i = -12, 12 do
+		local ang = baseAngle + (i * 0.22)
 		local dir = Vector3.new(math.sin(ang), 0, math.cos(ang)).Unit
-		for dist = 3.0, 20.0, 2.5 do
+		for dist = 2.0, 24.0, 2.0 do
 			local probePos = root.Position + (dir * dist)
 			local wallOrStepHit = workspace:Raycast(probePos + Vector3.new(0, 0.2, 0), dir * 2.5, rayParams)
-			local topHit = workspace:Raycast(probePos + (dir * 2.0) + Vector3.new(0, 12.0, 0), Vector3.new(0, -15.0, 0), rayParams)
+			local topHit = workspace:Raycast(probePos + (dir * 1.8) + Vector3.new(0, 16.0, 0), Vector3.new(0, -20.0, 0), rayParams)
 
-			if topHit and topHit.Position.Y > (root.Position.Y + 1.0) and topHit.Position.Y <= (targetRoot.Position.Y + 3.5) then
+			if topHit and topHit.Position.Y > (root.Position.Y + 0.8) and topHit.Position.Y <= (targetRoot.Position.Y + 4.5) then
 				if isOpenAreaAbove(topHit.Position, rayParams) then
 					local climbCandidate = topHit.Position + Vector3.new(0, 2.2, 0)
 					local toTargetFromSpot = targetRoot.Position - climbCandidate
 					local sideBlocked = workspace:Raycast(climbCandidate, toTargetFromSpot, rayParams)
 					local distToTarget = toTargetFromSpot.Magnitude
 					local distFromMe = (climbCandidate - root.Position).Magnitude
-					local bonus = ((wallOrStepHit and isLadderOrWallPiece(wallOrStepHit.Instance)) and 8 or 0) + (not sideBlocked and 8 or -4)
-					local score = bonus - (distToTarget * 0.6) - (distFromMe * 0.2)
+					local bonus = ((wallOrStepHit and isLadderOrWallPiece(wallOrStepHit.Instance)) and 10 or 0) + (not sideBlocked and 8 or -4)
+					local score = bonus - (distToTarget * 0.55) - (distFromMe * 0.18)
 					if score > bestScore then
 						bestScore = score
 						bestPoint = climbCandidate
@@ -514,7 +516,7 @@ local function findClimbOrLadderSpot(char, root, targetRoot)
 	end
 
 	cachedClimbPoint = bestPoint
-	cachedClimbUntil = now + 0.18
+	cachedClimbUntil = now + 0.16
 	return bestPoint
 end
 
@@ -557,7 +559,7 @@ local function findChaseDirection(char, root, targetRoot)
 		if climbSpot then
 			local distToClimb = (climbSpot - root.Position).Magnitude
 			local distToTarget = (targetRoot.Position - root.Position).Magnitude
-			if distToClimb <= (distToTarget + 8.0) then
+			if distToClimb <= (distToTarget + 12.0) then
 				goalPos = climbSpot
 			end
 		end
@@ -626,7 +628,7 @@ local function applyEdgeToEdgeJumpAssist(char, hum, root, moveDir, targetRoot)
 	if not char or not hum or not root then return false end
 
 	local now = os.clock()
-	if (now - lastEdgeAssistTime) < 0.32 then
+	if (now - lastEdgeAssistTime) < 0.30 then
 		return false
 	end
 
@@ -652,17 +654,17 @@ local function applyEdgeToEdgeJumpAssist(char, hum, root, moveDir, targetRoot)
 
 	local footPos = root.Position - Vector3.new(0, 2.4, 0)
 	local underFoot = workspace:Raycast(footPos + Vector3.new(0, 0.3, 0), Vector3.new(0, -1.6, 0), rayParams)
-	local aheadFloor = workspace:Raycast(root.Position + (dirUnit * 3.0), Vector3.new(0, -5.5, 0), rayParams)
+	local aheadFloor = workspace:Raycast(root.Position + (dirUnit * 3.2), Vector3.new(0, -5.5, 0), rayParams)
 	local nearEdge = (underFoot ~= nil and aheadFloor == nil)
 
 	if nearEdge and isOpenAreaAbove(root.Position + (dirUnit * 1.5), rayParams) then
 		lastEdgeAssistTime = now
 		lastJumpTime = now
-		local forwardBoost = math.clamp(hum.WalkSpeed * 1.12, 17, 30)
+		local forwardBoost = math.clamp(hum.WalkSpeed * 1.15, 18, 32)
 		local currentVel = root.AssemblyLinearVelocity
 		root.AssemblyLinearVelocity = Vector3.new(
 			dirUnit.X * forwardBoost,
-			math.max(currentVel.Y, 13.5),
+			math.max(currentVel.Y, 14.5),
 			dirUnit.Z * forwardBoost
 		)
 		return true
@@ -671,25 +673,79 @@ local function applyEdgeToEdgeJumpAssist(char, hum, root, moveDir, targetRoot)
 	return false
 end
 
--- يقفز تلقائياً فقط عندما يكون لاعب أعلى منك وأنت تحت في مساحة مفتوحة للصعود إليه
-local function shouldJumpOnlyWhenTargetAbove(char, hum, root, moveDir, targetRoot)
+-- صعود نحو منطقة مفتوحة فوقك: قفزة أولى ثم قفزة ثانية متتابعة عند الحاجة للوصول للخصم الأعلى
+local function tryClimbToOpenTargetAbove(char, hum, root, moveDir, targetRoot)
 	if not hum or not root or not targetRoot then return false end
-	if not isTargetAbove(root, targetRoot) then return false end
-
-	if (os.clock() - lastJumpTime) < 0.42 then
+	if not isTargetAbove(root, targetRoot) then
+		climbDoubleJumpUsed = false
 		return false
 	end
 
 	local state = hum:GetState()
-	if state == Enum.HumanoidStateType.Jumping or state == Enum.HumanoidStateType.Freefall then
-		return false
+	local isAirborne = (state == Enum.HumanoidStateType.Jumping or state == Enum.HumanoidStateType.Freefall)
+	if not isAirborne then
+		climbDoubleJumpUsed = false
 	end
+
+	local flatDir = Vector3.new(moveDir.X, 0, moveDir.Z)
+	if flatDir.Magnitude < 0.12 then
+		local toTarget = Vector3.new(targetRoot.Position.X - root.Position.X, 0, targetRoot.Position.Z - root.Position.Z)
+		if toTarget.Magnitude > 0.2 then
+			flatDir = toTarget.Unit
+		else
+			return false
+		end
+	end
+	local dirUnit = flatDir.Unit
 
 	local rayParams = RaycastParams.new()
 	rayParams.FilterType = Enum.RaycastFilterType.Exclude
 	rayParams.FilterDescendantsInstances = { char, targetRoot.Parent }
 
-	return isOpenAreaAbove(root.Position, rayParams)
+	if not isOpenAreaAbove(root.Position + (dirUnit * 1.2), rayParams) then
+		return false
+	end
+
+	local now = os.clock()
+	local currentVel = root.AssemblyLinearVelocity
+	local forwardSpeed = math.clamp(hum.WalkSpeed * 1.15, 18, 32)
+
+	-- القفزة الأولى عند وجود صعود/حافة/درج أمامك والخصم فوقك
+	if not isAirborne and (now - lastJumpTime) >= 0.32 then
+		lastJumpTime = now
+		climbDoubleJumpUsed = false
+		hum.Jump = true
+		pcall(function()
+			hum:ChangeState(Enum.HumanoidStateType.Jumping)
+		end)
+		root.AssemblyLinearVelocity = Vector3.new(
+			dirUnit.X * forwardSpeed,
+			math.max(currentVel.Y, 15.5),
+			dirUnit.Z * forwardSpeed
+		)
+		return true
+	end
+
+	-- القفزة الثانية في نفس الصعود للوصول لمنطقة مفتوحة أعلى إذا كان الهدف ما زال أعلى بوضوح
+	if isAirborne and not climbDoubleJumpUsed and currentVel.Y < 4.5 and (now - lastJumpTime) >= 0.22 then
+		local heightGap = targetRoot.Position.Y - root.Position.Y
+		if heightGap > 2.2 then
+			climbDoubleJumpUsed = true
+			lastJumpTime = now
+			hum.Jump = true
+			pcall(function()
+				hum:ChangeState(Enum.HumanoidStateType.Jumping)
+			end)
+			root.AssemblyLinearVelocity = Vector3.new(
+				dirUnit.X * forwardSpeed,
+				16.5,
+				dirUnit.Z * forwardSpeed
+			)
+			return true
+		end
+	end
+
+	return false
 end
 
 local function focusCameraOnTarget(myRoot, targetRoot)
@@ -1006,10 +1062,9 @@ local function buildUI()
 	hintLabel.TextSize = 11
 	hintLabel.TextWrapped = true
 	hintLabel.TextXAlignment = Enum.TextXAlignment.Right
-	hintLabel.Text = "قفز تلقائي فقط إذا لاعب فوقك + مساعدة حافة لحافة + شفافية تدريجية + تحكم بمكان الشات"
+	hintLabel.Text = "قفزة مزدوجة للأعلى نحو منطقة مفتوحة + مساعدة حافة لحافة + شفافية تدريجية + تحكم بمكان الشات"
 	hintLabel.Parent = contentFrame
 
-	-- نافذة شات بتصميم قريب من شات روبلوكس بحجم متوسط وقابلة للتحريك
 	local chatBoxFrame = Instance.new("Frame")
 	chatBoxFrame.Name = "RobloxStyleChatFrame"
 	chatBoxFrame.Size = UDim2.new(0, 290, 0, 195)
@@ -1039,7 +1094,6 @@ local function buildUI()
 	chatHeader.TextXAlignment = Enum.TextXAlignment.Left
 	chatHeader.Parent = chatBoxFrame
 
-	-- أزرار توجيه سريعة لتحريك مكان الشات بسهولة على الشاشة
 	local movePad = Instance.new("Frame")
 	movePad.Size = UDim2.new(0, 112, 0, 24)
 	movePad.Position = UDim2.new(1, -118, 0, 2)
@@ -1294,6 +1348,7 @@ player.CharacterAdded:Connect(function(newChar)
 	cachedNavUntil = 0
 	cachedClimbPoint = nil
 	cachedClimbUntil = 0
+	climbDoubleJumpUsed = false
 	hiddenBombParts = {}
 	ghostSavedParts = {}
 	local hum = newChar:WaitForChild("Humanoid", 10)
@@ -1348,17 +1403,15 @@ RunService.RenderStepped:Connect(function(dt)
 
 			if applyEdgeToEdgeJumpAssist(char, hum, root, moveVectorForJump, targetRoot) then
 				-- مساعدة قفز من حافة إلى حافة عند القفز قرب حافة
-			elseif shouldJumpOnlyWhenTargetAbove(char, hum, root, moveVectorForJump, targetRoot) then
-				lastJumpTime = os.clock()
-				hum.Jump = true
-				pcall(function()
-					hum:ChangeState(Enum.HumanoidStateType.Jumping)
-				end)
+			else
+				tryClimbToOpenTargetAbove(char, hum, root, moveVectorForJump, targetRoot)
 			end
 		else
+			climbDoubleJumpUsed = false
 			setNormalCamera()
 		end
 	else
+		climbDoubleJumpUsed = false
 		if camera and camera.CameraType == Enum.CameraType.Scriptable then
 			camera.CameraType = Enum.CameraType.Custom
 		end
