@@ -9,12 +9,18 @@ local camera = workspace.CurrentCamera
 
 local STATE = {
 	AutoChaseAndSpinEnabled = false,
+	AutoGrabAndPassEnabled = true,
 	HideBombVisualEnabled = false,
 	ChatWindowEnabled = false,
 	IpadViewEnabled = false,
 	IpadFOV = 95,
 	DefaultFOV = 70,
 	MaxBombTimer = 5,
+	GrabBombMaxTimer = 3.0,
+	GrabBombMaxDist = 14.0,
+	PassWindowMaxTimer = 2.0,
+	PassWindowMinTimer = 1.0,
+	RetreatDurationAfterPass = 1.6,
 	MaxSpinBombTimer = 3.0,
 	MinSpinBombTimer = 0.05,
 	SpinStartDelay = 0.22,
@@ -31,6 +37,9 @@ local uiRefs = {}
 local spinPhase = 0
 local baseForwardLook = nil
 local spinWindowEnteredAt = nil
+local hadBombLastFrame = false
+local retreatUntilClock = 0
+local lastGrabAttemptTime = 0
 local cachedNavDir = nil
 local cachedNavUntil = 0
 local cachedClimbPoint = nil
@@ -143,6 +152,8 @@ local function hardStopChaseAndSpin()
 	baseForwardLook = nil
 	spinPhase = 0
 	spinWindowEnteredAt = nil
+	hadBombLastFrame = false
+	retreatUntilClock = 0
 	cachedNavDir = nil
 	cachedNavUntil = 0
 	cachedClimbPoint = nil
@@ -371,17 +382,17 @@ local function isPlayerInActiveMatch(otherPlayer, otherChar, otherHum, otherRoot
 	return true
 end
 
+local function parseNumberFromText(txt)
+	if type(txt) ~= "string" then return nil end
+	local numStr = string.match(txt, "^%s*(%d+%.?%d*)%s*s?$") or string.match(txt, "(%d+%.?%d*)")
+	if numStr then
+		return tonumber(numStr)
+	end
+	return nil
+end
+
 local function getBombRemainingSeconds(char)
 	if not char then return nil end
-
-	local function parseNumberFromText(txt)
-		if type(txt) ~= "string" then return nil end
-		local numStr = string.match(txt, "^%s*(%d+%.?%d*)%s*s?$") or string.match(txt, "(%d+%.?%d*)")
-		if numStr then
-			return tonumber(numStr)
-		end
-		return nil
-	end
 
 	for _, item in ipairs(char:GetChildren()) do
 		if item:IsA("Tool") and isBombName(item.Name) then
@@ -425,6 +436,91 @@ local function getBombRemainingSeconds(char)
 	end
 
 	return nil
+end
+
+local function getAnyBombTimerSeconds()
+	local char = getCharacterData()
+	local myTimer = getBombRemainingSeconds(char)
+	if myTimer ~= nil then
+		return myTimer
+	end
+
+	for _, otherPlayer in ipairs(Players:GetPlayers()) do
+		if otherPlayer ~= player and otherPlayer.Character then
+			local t = getBombRemainingSeconds(otherPlayer.Character)
+			if t ~= nil then
+				return t
+			end
+		end
+	end
+
+	return nil
+end
+
+local function getNearbyBombHolderRoot(myRoot)
+	if not myRoot then return nil end
+	local closestRoot = nil
+	local closestDist = STATE.GrabBombMaxDist
+
+	for _, otherPlayer in ipairs(Players:GetPlayers()) do
+		if otherPlayer ~= player and otherPlayer.Character and not isSameTeam(otherPlayer, otherPlayer.Character) then
+			if otherPlayerHasBomb(otherPlayer, otherPlayer.Character) then
+				local _, otherHum, otherRoot = getCharacterData(otherPlayer.Character)
+				if otherHum and otherRoot and isPlayerInActiveMatch(otherPlayer, otherPlayer.Character, otherHum, otherRoot, myRoot) then
+					local dist = (otherRoot.Position - myRoot.Position).Magnitude
+					if dist <= closestDist then
+						closestDist = dist
+						closestRoot = otherRoot
+					end
+				end
+			end
+		end
+	end
+
+	return closestRoot
+end
+
+local function tryGrabBombWhenNear(char, hum, root, holderRoot)
+	if not char or not hum or not root or not holderRoot then return false end
+	local now = os.clock()
+	if (now - lastGrabAttemptTime) < 0.14 then
+		return true
+	end
+	lastGrabAttemptTime = now
+
+	local dist = (holderRoot.Position - root.Position).Magnitude
+	if dist <= 6.5 then
+		pcall(function()
+			for _, item in ipairs(holderRoot.Parent:GetChildren()) do
+				if item:IsA("Tool") and isBombName(item.Name) then
+					item:Activate()
+				end
+			end
+		end)
+		pcall(function()
+			for _, desc in ipairs(holderRoot.Parent:GetDescendants()) do
+				if desc:IsA("ProximityPrompt") and desc.Enabled then
+					fireproximityprompt(desc)
+				end
+			end
+		end)
+		local backpack = player:FindFirstChild("Backpack")
+		if backpack then
+			for _, item in ipairs(backpack:GetChildren()) do
+				if item:IsA("Tool") and isBombName(item.Name) then
+					hum:EquipTool(item)
+				end
+			end
+		end
+	end
+	return true
+end
+
+local function isInPassWindow(char)
+	if not char or not hasBombInHand(char) then return false end
+	local remaining = getBombRemainingSeconds(char)
+	if remaining == nil then return true end
+	return remaining <= STATE.PassWindowMaxTimer and remaining >= STATE.PassWindowMinTimer
 end
 
 local function shouldChaseNow(char)
@@ -492,6 +588,37 @@ local function getNearestValidTargetRoot(myRoot)
 	end
 
 	return nearestRoot
+end
+
+local function getRetreatDirection(char, root, threatRoot)
+	local awayFlat = Vector3.new(root.Position.X - threatRoot.Position.X, 0, root.Position.Z - threatRoot.Position.Z)
+	local baseAway = awayFlat.Magnitude > 0.1 and awayFlat.Unit or -root.CFrame.LookVector
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	rayParams.FilterDescendantsInstances = { char, threatRoot.Parent }
+
+	local angles = { 0, 0.45, -0.45, 0.9, -0.9, 1.35, -1.35 }
+	local bestDir = baseAway
+	local bestScore = -math.huge
+
+	for _, ang in ipairs(angles) do
+		local cand = (CFrame.Angles(0, ang, 0) * baseAway).Unit
+		local wallHit = workspace:Raycast(root.Position + Vector3.new(0, 0.4, 0), cand * 5.0, rayParams)
+		local floorProbe = root.Position + (cand * 4.5) + Vector3.new(0, 1.0, 0)
+		local floorHit = workspace:Raycast(floorProbe, Vector3.new(0, -6.5, 0), rayParams)
+
+		local score = cand:Dot(baseAway) * 10
+		if wallHit then score = score - 14 end
+		if not floorHit then score = score - 14 end
+
+		if score > bestScore then
+			bestScore = score
+			bestDir = cand
+		end
+	end
+
+	return bestDir
 end
 
 local function isLadderOrWallPiece(inst)
@@ -952,7 +1079,7 @@ local function buildUI()
 	rightStroke.Parent = rightQuickBtn
 
 	local panelWidth = 472
-	local panelHeight = 356
+	local panelHeight = 398
 
 	local mainFrame = Instance.new("Frame")
 	mainFrame.Name = "MainPanel"
@@ -1008,9 +1135,18 @@ local function buildUI()
 	chaseSpinBtn.Parent = contentFrame
 	Instance.new("UICorner", chaseSpinBtn).CornerRadius = UDim.new(0, 10)
 
+	local grabPassBtn = Instance.new("TextButton")
+	grabPassBtn.Size = UDim2.new(1, 0, 0, 38)
+	grabPassBtn.Position = UDim2.new(0, 0, 0, 44)
+	grabPassBtn.Font = Enum.Font.GothamBold
+	grabPassBtn.TextSize = 12
+	grabPassBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	grabPassBtn.Parent = contentFrame
+	Instance.new("UICorner", grabPassBtn).CornerRadius = UDim.new(0, 10)
+
 	local spinSpeedRow = Instance.new("Frame")
 	spinSpeedRow.Size = UDim2.new(1, 0, 0, 38)
-	spinSpeedRow.Position = UDim2.new(0, 0, 0, 44)
+	spinSpeedRow.Position = UDim2.new(0, 0, 0, 88)
 	spinSpeedRow.BackgroundTransparency = 1
 	spinSpeedRow.Parent = contentFrame
 
@@ -1039,7 +1175,7 @@ local function buildUI()
 
 	local hideBombBtn = Instance.new("TextButton")
 	hideBombBtn.Size = UDim2.new(1, 0, 0, 38)
-	hideBombBtn.Position = UDim2.new(0, 0, 0, 88)
+	hideBombBtn.Position = UDim2.new(0, 0, 0, 132)
 	hideBombBtn.Font = Enum.Font.GothamBold
 	hideBombBtn.TextSize = 13
 	hideBombBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
@@ -1048,7 +1184,7 @@ local function buildUI()
 
 	local chatToggleBtn = Instance.new("TextButton")
 	chatToggleBtn.Size = UDim2.new(1, 0, 0, 38)
-	chatToggleBtn.Position = UDim2.new(0, 0, 0, 132)
+	chatToggleBtn.Position = UDim2.new(0, 0, 0, 176)
 	chatToggleBtn.Font = Enum.Font.GothamBold
 	chatToggleBtn.TextSize = 13
 	chatToggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
@@ -1057,7 +1193,7 @@ local function buildUI()
 
 	local ipadRow = Instance.new("Frame")
 	ipadRow.Size = UDim2.new(1, 0, 0, 38)
-	ipadRow.Position = UDim2.new(0, 0, 0, 176)
+	ipadRow.Position = UDim2.new(0, 0, 0, 220)
 	ipadRow.BackgroundTransparency = 1
 	ipadRow.Parent = contentFrame
 
@@ -1083,15 +1219,15 @@ local function buildUI()
 	Instance.new("UICorner", fovInput).CornerRadius = UDim.new(0, 10)
 
 	local hintLabel = Instance.new("TextLabel")
-	hintLabel.Size = UDim2.new(1, 0, 0, 80)
-	hintLabel.Position = UDim2.new(0, 0, 0, 222)
+	hintLabel.Size = UDim2.new(1, 0, 0, 74)
+	hintLabel.Position = UDim2.new(0, 0, 0, 264)
 	hintLabel.BackgroundTransparency = 1
 	hintLabel.TextColor3 = Color3.fromRGB(205, 218, 245)
 	hintLabel.Font = Enum.Font.Gotham
 	hintLabel.TextSize = 11
 	hintLabel.TextWrapped = true
 	hintLabel.TextXAlignment = Enum.TextXAlignment.Right
-	hintLabel.Text = "Spin بين 3ث و 1ث بتأخير ضئيل + سحب الشات مباشرة + نص فوق الرأس + قفزة مزدوجة للأعلى"
+	hintLabel.Text = "أخذ عند 3ث (قريب) + إعطاء بين 2ث و 1ث ثم ابتعاد + Spin بتأخير + سحب الشات مباشرة"
 	hintLabel.Parent = contentFrame
 
 	local chatBoxFrame = Instance.new("Frame")
@@ -1219,6 +1355,11 @@ local function buildUI()
 	rightQuickBtn.MouseButton1Click:Connect(toggleChaseAndSpin)
 	chaseSpinBtn.MouseButton1Click:Connect(toggleChaseAndSpin)
 
+	grabPassBtn.MouseButton1Click:Connect(function()
+		STATE.AutoGrabAndPassEnabled = not STATE.AutoGrabAndPassEnabled
+		uiRefs.updateButtons()
+	end)
+
 	applySpinSpeedBtn.MouseButton1Click:Connect(commitSpinSpeed)
 	spinSpeedInput.FocusLost:Connect(commitSpinSpeed)
 
@@ -1270,6 +1411,9 @@ local function buildUI()
 		chaseSpinBtn.Text = "ملاحقة + Spin (3ث-1ث/سرعة 24) : " .. (STATE.AutoChaseAndSpinEnabled and "شغال" or "مطفي")
 		chaseSpinBtn.BackgroundColor3 = STATE.AutoChaseAndSpinEnabled and activeColor or offColor
 
+		grabPassBtn.Text = "أخذ 3ث (قريب) + إعطاء (2ث-1ث) وابتعاد : " .. (STATE.AutoGrabAndPassEnabled and "شغال" or "مطفي")
+		grabPassBtn.BackgroundColor3 = STATE.AutoGrabAndPassEnabled and activeColor or offColor
+
 		rightQuickBtn.Text = "ملاحقة+Spin : " .. (STATE.AutoChaseAndSpinEnabled and "شغال" or "مطفي")
 		rightQuickBtn.BackgroundColor3 = STATE.AutoChaseAndSpinEnabled and activeColor or offColor
 
@@ -1299,6 +1443,8 @@ player.CharacterAdded:Connect(function(newChar)
 	baseForwardLook = nil
 	spinPhase = 0
 	spinWindowEnteredAt = nil
+	hadBombLastFrame = false
+	retreatUntilClock = 0
 	cachedNavDir = nil
 	cachedNavUntil = 0
 	cachedClimbPoint = nil
@@ -1337,46 +1483,65 @@ RunService.RenderStepped:Connect(function(dt)
 		camera.FieldOfView = STATE.IpadFOV
 	end
 
+	local now = os.clock()
+	local currentlyHasBomb = hasBombInHand(char)
+	if hadBombLastFrame and not currentlyHasBomb then
+		retreatUntilClock = now + STATE.RetreatDurationAfterPass
+	end
+	hadBombLastFrame = currentlyHasBomb
+
 	local moveVectorForJump = hum.MoveDirection
-	if STATE.AutoChaseAndSpinEnabled and shouldChaseNow(char) then
-		local targetRoot = getNearestValidTargetRoot(root)
-		if targetRoot then
-			focusCameraOnTarget(root, targetRoot)
-			local navDir = findChaseDirection(char, root, targetRoot)
-			if navDir.Magnitude > 0.1 then
-				moveVectorForJump = navDir.Unit
-				hum.AutoRotate = not canTriggerSpinNow(char)
-				hum:Move(navDir.Unit, false)
-			end
+	local handledSpecialAction = false
 
-			if applyEdgeToEdgeJumpAssist(char, hum, root, moveVectorForJump, targetRoot) then
-				-- مساعدة قفز من حافة إلى حافة عند القفز قرب حافة
-			else
-				tryClimbToOpenTargetAbove(char, hum, root, moveVectorForJump, targetRoot)
+	if STATE.AutoChaseAndSpinEnabled and STATE.AutoGrabAndPassEnabled then
+		local anyTimer = getAnyBombTimerSeconds()
+
+		if not currentlyHasBomb then
+			local nearHolderRoot = getNearbyBombHolderRoot(root)
+			if nearHolderRoot and (anyTimer == nil or anyTimer <= STATE.GrabBombMaxTimer) then
+				handledSpecialAction = true
+				focusCameraOnTarget(root, nearHolderRoot)
+				local navDir = findChaseDirection(char, root, nearHolderRoot)
+				if navDir.Magnitude > 0.1 then
+					moveVectorForJump = navDir.Unit
+					hum.AutoRotate = true
+					hum:Move(navDir.Unit, false)
+				end
+				tryGrabBombWhenNear(char, hum, root, nearHolderRoot)
+				if applyEdgeToEdgeJumpAssist(char, hum, root, moveVectorForJump, nearHolderRoot) then
+					-- قفز حافة أثناء الاقتراب لأخذ القنبلة
+				else
+					tryClimbToOpenTargetAbove(char, hum, root, moveVectorForJump, nearHolderRoot)
+				end
+			elseif now < retreatUntilClock then
+				local threatHolder = getNearbyBombHolderRoot(root)
+				if threatHolder then
+					handledSpecialAction = true
+					local awayDir = getRetreatDirection(char, root, threatHolder)
+					moveVectorForJump = awayDir
+					hum.AutoRotate = true
+					hum:Move(awayDir, false)
+				end
 			end
-		else
-			climbDoubleJumpUsed = false
-			setNormalCamera()
-		end
-	else
-		climbDoubleJumpUsed = false
-		if camera and camera.CameraType == Enum.CameraType.Scriptable then
-			camera.CameraType = Enum.CameraType.Custom
-		end
-		if hum and not hum.AutoRotate then
-			hum.AutoRotate = true
-		end
-		if hum.Jump or hum:GetState() == Enum.HumanoidStateType.Jumping then
-			applyEdgeToEdgeJumpAssist(char, hum, root, moveVectorForJump, nil)
+		elseif isInPassWindow(char) then
+			local targetRoot = getNearestValidTargetRoot(root)
+			if targetRoot then
+				handledSpecialAction = true
+				focusCameraOnTarget(root, targetRoot)
+				local navDir = findChaseDirection(char, root, targetRoot)
+				if navDir.Magnitude > 0.1 then
+					moveVectorForJump = navDir.Unit
+					hum.AutoRotate = not canTriggerSpinNow(char)
+					hum:Move(navDir.Unit, false)
+				end
+				if applyEdgeToEdgeJumpAssist(char, hum, root, moveVectorForJump, targetRoot) then
+					-- قفز حافة أثناء ملاحقة الإعطاء
+				else
+					tryClimbToOpenTargetAbove(char, hum, root, moveVectorForJump, targetRoot)
+				end
+			end
 		end
 	end
 
-	if canTriggerSpinNow(char) then
-		applyLimitedFrontSpinWhileMoving(hum, root, dt)
-	else
-		baseForwardLook = nil
-		if hum and not hum.AutoRotate then
-			hum.AutoRotate = true
-		end
-	end
-end)
+	if not handledSpecialAction then
+		if STATE.Aut
