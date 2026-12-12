@@ -2,6 +2,7 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local CoreGui = game:GetService("CoreGui")
 local TextChatService = game:GetService("TextChatService")
+local Debris = game:GetService("Debris")
 
 local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
@@ -9,30 +10,27 @@ local camera = workspace.CurrentCamera
 local STATE = {
 	AutoChaseAndSpinEnabled = false,
 	HideBombVisualEnabled = false,
-	TransparentGhostEnabled = false,
 	ChatWindowEnabled = false,
-	ChatMoveMode = false,
 	IpadViewEnabled = false,
 	IpadFOV = 95,
 	DefaultFOV = 70,
 	MaxBombTimer = 5,
-	MaxSpinBombTimer = 3,
+	MaxSpinBombTimer = 3.0,
+	MinSpinBombTimer = 0.05,
+	SpinStartDelay = 0.22,
 	MaxVerticalHeightDiff = 2.5,
 	MaxClimbReachHeight = 35,
 	MaxChaseDistance = 85,
 	CameraPullBack = 16.5,
 	CameraLift = 6.2,
 	SpinSpeed = 24,
-	MaxFrontSwingDeg = 42,
-	GhostTransparency = 0.75
+	MaxFrontSwingDeg = 42
 }
-
-local GHOST_STEPS = { 0.25, 0.50, 0.75, 0.90 }
-local ghostStepIndex = 3
 
 local uiRefs = {}
 local spinPhase = 0
 local baseForwardLook = nil
+local spinWindowEnteredAt = nil
 local cachedNavDir = nil
 local cachedNavUntil = 0
 local cachedClimbPoint = nil
@@ -41,7 +39,6 @@ local lastJumpTime = 0
 local lastEdgeAssistTime = 0
 local climbDoubleJumpUsed = false
 local hiddenBombParts = {}
-local ghostSavedParts = {}
 local chatConnections = {}
 
 local function getUiParent()
@@ -66,6 +63,53 @@ local function getCharacterData(char)
 		return nil
 	end
 	return targetChar, hum, root
+end
+
+local function showOverheadChatText(char, textMsg)
+	if not char or not textMsg or textMsg == "" then return end
+	local head = char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart")
+	if not head then return end
+
+	local oldBubble = head:FindFirstChild("HaiderOverheadChat")
+	if oldBubble then
+		oldBubble:Destroy()
+	end
+
+	local billboard = Instance.new("BillboardGui")
+	billboard.Name = "HaiderOverheadChat"
+	billboard.Adornee = head
+	billboard.Size = UDim2.new(0, 220, 0, 42)
+	billboard.StudsOffset = Vector3.new(0, 3.1, 0)
+	billboard.AlwaysOnTop = true
+	billboard.MaxDistance = 80
+	billboard.Parent = head
+
+	local bg = Instance.new("Frame")
+	bg.Size = UDim2.new(1, 0, 1, 0)
+	bg.BackgroundColor3 = Color3.fromRGB(16, 22, 38)
+	bg.BackgroundTransparency = 0.15
+	bg.BorderSizePixel = 0
+	bg.Parent = billboard
+	Instance.new("UICorner", bg).CornerRadius = UDim.new(0, 10)
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Color3.fromRGB(235, 190, 75)
+	stroke.Thickness = 1.2
+	stroke.Parent = bg
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(1, -12, 1, -6)
+	lbl.Position = UDim2.new(0, 6, 0, 3)
+	lbl.BackgroundTransparency = 1
+	lbl.Text = tostring(textMsg)
+	lbl.TextColor3 = Color3.fromRGB(255, 255, 255)
+	lbl.Font = Enum.Font.GothamBold
+	lbl.TextSize = 13
+	lbl.TextScaled = false
+	lbl.TextWrapped = true
+	lbl.Parent = bg
+
+	Debris:AddItem(billboard, 4.5)
 end
 
 local function applyCameraFOV()
@@ -98,6 +142,7 @@ local function hardStopChaseAndSpin()
 	STATE.AutoChaseAndSpinEnabled = false
 	baseForwardLook = nil
 	spinPhase = 0
+	spinWindowEnteredAt = nil
 	cachedNavDir = nil
 	cachedNavUntil = 0
 	cachedClimbPoint = nil
@@ -120,37 +165,6 @@ local function hardStopChaseAndSpin()
 	end
 	if char and uiRefs.updateButtons then
 		uiRefs.updateButtons()
-	end
-end
-
-local function restoreGhostTransparency()
-	for part, oldTrans in pairs(ghostSavedParts) do
-		if part and part.Parent then
-			pcall(function()
-				part.Transparency = oldTrans
-			end)
-		end
-	end
-	ghostSavedParts = {}
-end
-
-local function applyGhostTransparency(char)
-	if not STATE.TransparentGhostEnabled or not char then
-		restoreGhostTransparency()
-		return
-	end
-
-	for _, desc in ipairs(char:GetDescendants()) do
-		if desc:IsA("BasePart") and desc.Name ~= "HumanoidRootPart" then
-			if not hiddenBombParts[desc] and ghostSavedParts[desc] == nil then
-				ghostSavedParts[desc] = desc.Transparency
-			end
-			if not hiddenBombParts[desc] then
-				pcall(function()
-					desc.Transparency = math.max(ghostSavedParts[desc] or 0, STATE.GhostTransparency)
-				end)
-			end
-		end
 	end
 end
 
@@ -424,13 +438,34 @@ local function shouldChaseNow(char)
 end
 
 local function canTriggerSpinNow(char)
-	if not STATE.AutoChaseAndSpinEnabled or not char then return false end
-	if not hasBombInHand(char) then return false end
-	local remaining = getBombRemainingSeconds(char)
-	if remaining ~= nil then
-		return remaining <= STATE.MaxSpinBombTimer and remaining > 0
+	if not STATE.AutoChaseAndSpinEnabled or not char then
+		spinWindowEnteredAt = nil
+		return false
 	end
-	return false
+	if not hasBombInHand(char) then
+		spinWindowEnteredAt = nil
+		return false
+	end
+
+	local remaining = getBombRemainingSeconds(char)
+	if remaining == nil then
+		spinWindowEnteredAt = nil
+		return false
+	end
+
+	local inSpinRange = (remaining <= STATE.MaxSpinBombTimer) and (remaining >= STATE.MinSpinBombTimer)
+	if not inSpinRange then
+		spinWindowEnteredAt = nil
+		return false
+	end
+
+	local now = os.clock()
+	if not spinWindowEnteredAt then
+		spinWindowEnteredAt = now
+		return false
+	end
+
+	return (now - spinWindowEnteredAt) >= STATE.SpinStartDelay
 end
 
 local function isTargetAbove(myRoot, targetRoot)
@@ -623,7 +658,6 @@ local function findChaseDirection(char, root, targetRoot)
 	return bestDir
 end
 
--- مساعدة ذكية للقفز من حافة إلى حافة من أول قفزة فقط عند القرب من حافة والقفز
 local function applyEdgeToEdgeJumpAssist(char, hum, root, moveDir, targetRoot)
 	if not char or not hum or not root then return false end
 
@@ -673,7 +707,6 @@ local function applyEdgeToEdgeJumpAssist(char, hum, root, moveDir, targetRoot)
 	return false
 end
 
--- صعود نحو منطقة مفتوحة فوقك: قفزة أولى ثم قفزة ثانية متتابعة عند الحاجة للوصول للخصم الأعلى
 local function tryClimbToOpenTargetAbove(char, hum, root, moveDir, targetRoot)
 	if not hum or not root or not targetRoot then return false end
 	if not isTargetAbove(root, targetRoot) then
@@ -710,7 +743,6 @@ local function tryClimbToOpenTargetAbove(char, hum, root, moveDir, targetRoot)
 	local currentVel = root.AssemblyLinearVelocity
 	local forwardSpeed = math.clamp(hum.WalkSpeed * 1.15, 18, 32)
 
-	-- القفزة الأولى عند وجود صعود/حافة/درج أمامك والخصم فوقك
 	if not isAirborne and (now - lastJumpTime) >= 0.32 then
 		lastJumpTime = now
 		climbDoubleJumpUsed = false
@@ -726,7 +758,6 @@ local function tryClimbToOpenTargetAbove(char, hum, root, moveDir, targetRoot)
 		return true
 	end
 
-	-- القفزة الثانية في نفس الصعود للوصول لمنطقة مفتوحة أعلى إذا كان الهدف ما زال أعلى بوضوح
 	if isAirborne and not climbDoubleJumpUsed and currentVel.Y < 4.5 and (now - lastJumpTime) >= 0.22 then
 		local heightGap = targetRoot.Position.Y - root.Position.Y
 		if heightGap > 2.2 then
@@ -809,7 +840,14 @@ local function bindChatFeed(appendLine)
 			if ch:IsA("TextChannel") then
 				table.insert(chatConnections, ch.MessageReceived:Connect(function(msg)
 					local sender = msg.TextSource and msg.TextSource.Name or "System"
-					appendLine(sender .. ": " .. tostring(msg.Text or ""))
+					local txt = tostring(msg.Text or "")
+					appendLine(sender .. ": " .. txt)
+					if msg.TextSource and msg.TextSource.UserId == player.UserId then
+						local char = getCharacterData()
+						if char then
+							showOverheadChatText(char, txt)
+						end
+					end
 				end))
 			end
 		end
@@ -817,7 +855,14 @@ local function bindChatFeed(appendLine)
 			if ch:IsA("TextChannel") then
 				table.insert(chatConnections, ch.MessageReceived:Connect(function(msg)
 					local sender = msg.TextSource and msg.TextSource.Name or "System"
-					appendLine(sender .. ": " .. tostring(msg.Text or ""))
+					local txt = tostring(msg.Text or "")
+					appendLine(sender .. ": " .. txt)
+					if msg.TextSource and msg.TextSource.UserId == player.UserId then
+						local char = getCharacterData()
+						if char then
+							showOverheadChatText(char, txt)
+						end
+					end
 				end))
 			end
 		end))
@@ -825,13 +870,27 @@ local function bindChatFeed(appendLine)
 
 	for _, plr in ipairs(Players:GetPlayers()) do
 		table.insert(chatConnections, plr.Chatted:Connect(function(msgText)
-			appendLine(plr.DisplayName .. ": " .. tostring(msgText or ""))
+			local txt = tostring(msgText or "")
+			appendLine(plr.DisplayName .. ": " .. txt)
+			if plr == player then
+				local char = getCharacterData()
+				if char then
+					showOverheadChatText(char, txt)
+				end
+			end
 		end))
 	end
 
 	table.insert(chatConnections, Players.PlayerAdded:Connect(function(plr)
 		table.insert(chatConnections, plr.Chatted:Connect(function(msgText)
-			appendLine(plr.DisplayName .. ": " .. tostring(msgText or ""))
+			local txt = tostring(msgText or "")
+			appendLine(plr.DisplayName .. ": " .. txt)
+			if plr == player then
+				local char = getCharacterData()
+				if char then
+					showOverheadChatText(char, txt)
+				end
+			end
 		end))
 	end))
 end
@@ -839,6 +898,11 @@ end
 local function sendRobloxChatMessage(textToSend)
 	local trimmed = string.match(tostring(textToSend or ""), "^%s*(.-)%s*$")
 	if not trimmed or trimmed == "" then return end
+
+	local char = getCharacterData()
+	if char then
+		showOverheadChatText(char, trimmed)
+	end
 
 	local sent = false
 	pcall(function()
@@ -888,7 +952,7 @@ local function buildUI()
 	rightStroke.Parent = rightQuickBtn
 
 	local panelWidth = 472
-	local panelHeight = 368
+	local panelHeight = 356
 
 	local mainFrame = Instance.new("Frame")
 	mainFrame.Name = "MainPanel"
@@ -974,57 +1038,22 @@ local function buildUI()
 	Instance.new("UICorner", applySpinSpeedBtn).CornerRadius = UDim.new(0, 10)
 
 	local hideBombBtn = Instance.new("TextButton")
-	hideBombBtn.Size = UDim2.new(0.46, -4, 0, 38)
+	hideBombBtn.Size = UDim2.new(1, 0, 0, 38)
 	hideBombBtn.Position = UDim2.new(0, 0, 0, 88)
 	hideBombBtn.Font = Enum.Font.GothamBold
-	hideBombBtn.TextSize = 12
+	hideBombBtn.TextSize = 13
 	hideBombBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 	hideBombBtn.Parent = contentFrame
 	Instance.new("UICorner", hideBombBtn).CornerRadius = UDim.new(0, 10)
 
-	local ghostBtn = Instance.new("TextButton")
-	ghostBtn.Size = UDim2.new(0.36, -4, 0, 38)
-	ghostBtn.Position = UDim2.new(0.46, 2, 0, 88)
-	ghostBtn.Font = Enum.Font.GothamBold
-	ghostBtn.TextSize = 11
-	ghostBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-	ghostBtn.Parent = contentFrame
-	Instance.new("UICorner", ghostBtn).CornerRadius = UDim.new(0, 10)
-
-	local ghostStepBtn = Instance.new("TextButton")
-	ghostStepBtn.Size = UDim2.new(0.18, -2, 0, 38)
-	ghostStepBtn.Position = UDim2.new(0.82, 2, 0, 88)
-	ghostStepBtn.BackgroundColor3 = Color3.fromRGB(34, 48, 88)
-	ghostStepBtn.TextColor3 = Color3.fromRGB(255, 215, 95)
-	ghostStepBtn.Font = Enum.Font.GothamBold
-	ghostStepBtn.TextSize = 11
-	ghostStepBtn.Text = "شفافية +"
-	ghostStepBtn.Parent = contentFrame
-	Instance.new("UICorner", ghostStepBtn).CornerRadius = UDim.new(0, 10)
-
-	local chatRow = Instance.new("Frame")
-	chatRow.Size = UDim2.new(1, 0, 0, 38)
-	chatRow.Position = UDim2.new(0, 0, 0, 132)
-	chatRow.BackgroundTransparency = 1
-	chatRow.Parent = contentFrame
-
 	local chatToggleBtn = Instance.new("TextButton")
-	chatToggleBtn.Size = UDim2.new(0.64, -4, 1, 0)
-	chatToggleBtn.Position = UDim2.new(0, 0, 0, 0)
+	chatToggleBtn.Size = UDim2.new(1, 0, 0, 38)
+	chatToggleBtn.Position = UDim2.new(0, 0, 0, 132)
 	chatToggleBtn.Font = Enum.Font.GothamBold
-	chatToggleBtn.TextSize = 12
+	chatToggleBtn.TextSize = 13
 	chatToggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-	chatToggleBtn.Parent = chatRow
+	chatToggleBtn.Parent = contentFrame
 	Instance.new("UICorner", chatToggleBtn).CornerRadius = UDim.new(0, 10)
-
-	local chatMoveBtn = Instance.new("TextButton")
-	chatMoveBtn.Size = UDim2.new(0.36, -4, 1, 0)
-	chatMoveBtn.Position = UDim2.new(0.64, 4, 0, 0)
-	chatMoveBtn.Font = Enum.Font.GothamBold
-	chatMoveBtn.TextSize = 12
-	chatMoveBtn.TextColor3 = Color3.fromRGB(255, 215, 95)
-	chatMoveBtn.Parent = chatRow
-	Instance.new("UICorner", chatMoveBtn).CornerRadius = UDim.new(0, 10)
 
 	local ipadRow = Instance.new("Frame")
 	ipadRow.Size = UDim2.new(1, 0, 0, 38)
@@ -1054,7 +1083,7 @@ local function buildUI()
 	Instance.new("UICorner", fovInput).CornerRadius = UDim.new(0, 10)
 
 	local hintLabel = Instance.new("TextLabel")
-	hintLabel.Size = UDim2.new(1, 0, 0, 88)
+	hintLabel.Size = UDim2.new(1, 0, 0, 80)
 	hintLabel.Position = UDim2.new(0, 0, 0, 222)
 	hintLabel.BackgroundTransparency = 1
 	hintLabel.TextColor3 = Color3.fromRGB(205, 218, 245)
@@ -1062,19 +1091,19 @@ local function buildUI()
 	hintLabel.TextSize = 11
 	hintLabel.TextWrapped = true
 	hintLabel.TextXAlignment = Enum.TextXAlignment.Right
-	hintLabel.Text = "قفزة مزدوجة للأعلى نحو منطقة مفتوحة + مساعدة حافة لحافة + شفافية تدريجية + تحكم بمكان الشات"
+	hintLabel.Text = "Spin بين 3ث و 1ث بتأخير ضئيل + سحب الشات مباشرة + نص فوق الرأس + قفزة مزدوجة للأعلى"
 	hintLabel.Parent = contentFrame
 
 	local chatBoxFrame = Instance.new("Frame")
 	chatBoxFrame.Name = "RobloxStyleChatFrame"
-	chatBoxFrame.Size = UDim2.new(0, 290, 0, 195)
-	chatBoxFrame.Position = UDim2.new(0.03, 0, 0.54, 0)
+	chatBoxFrame.Size = UDim2.new(0, 335, 0, 230)
+	chatBoxFrame.Position = UDim2.new(0.03, 0, 0.50, 0)
 	chatBoxFrame.BackgroundColor3 = Color3.fromRGB(20, 24, 34)
 	chatBoxFrame.BackgroundTransparency = 0.14
 	chatBoxFrame.BorderSizePixel = 0
 	chatBoxFrame.Visible = STATE.ChatWindowEnabled
-	chatBoxFrame.Active = true
-	chatBoxFrame.Draggable = true
+	chatBoxFrame.Active = STATE.ChatWindowEnabled
+	chatBoxFrame.Draggable = STATE.ChatWindowEnabled
 	chatBoxFrame.Parent = gui
 	Instance.new("UICorner", chatBoxFrame).CornerRadius = UDim.new(0, 10)
 
@@ -1084,56 +1113,19 @@ local function buildUI()
 	chatStroke.Parent = chatBoxFrame
 
 	local chatHeader = Instance.new("TextLabel")
-	chatHeader.Size = UDim2.new(1, -16, 0, 22)
+	chatHeader.Size = UDim2.new(1, -16, 0, 24)
 	chatHeader.Position = UDim2.new(0, 8, 0, 2)
 	chatHeader.BackgroundTransparency = 1
-	chatHeader.Text = "Chat"
+	chatHeader.Text = "Chat (اسحب لتحريكه)"
 	chatHeader.TextColor3 = Color3.fromRGB(225, 232, 248)
 	chatHeader.Font = Enum.Font.GothamBold
 	chatHeader.TextSize = 12
 	chatHeader.TextXAlignment = Enum.TextXAlignment.Left
 	chatHeader.Parent = chatBoxFrame
 
-	local movePad = Instance.new("Frame")
-	movePad.Size = UDim2.new(0, 112, 0, 24)
-	movePad.Position = UDim2.new(1, -118, 0, 2)
-	movePad.BackgroundTransparency = 1
-	movePad.Visible = STATE.ChatMoveMode
-	movePad.Parent = chatBoxFrame
-
-	local function makeDirBtn(txt, xPos)
-		local b = Instance.new("TextButton")
-		b.Size = UDim2.new(0, 25, 0, 22)
-		b.Position = UDim2.new(0, xPos, 0, 0)
-		b.BackgroundColor3 = Color3.fromRGB(38, 52, 88)
-		b.TextColor3 = Color3.fromRGB(255, 215, 95)
-		b.Font = Enum.Font.GothamBold
-		b.TextSize = 11
-		b.Text = txt
-		b.Parent = movePad
-		Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
-		return b
-	end
-
-	local leftBtn = makeDirBtn("←", 0)
-	local upBtn = makeDirBtn("↑", 28)
-	local downBtn = makeDirBtn("↓", 56)
-	local rightBtn = makeDirBtn("→", 84)
-
-	local function nudgeChat(dx, dy)
-		local newX = math.clamp(chatBoxFrame.Position.X.Offset + dx, 0, math.max(0, gui.AbsoluteSize.X - chatBoxFrame.AbsoluteSize.X))
-		local newY = math.clamp(chatBoxFrame.Position.Y.Offset + dy, 0, math.max(0, gui.AbsoluteSize.Y - chatBoxFrame.AbsoluteSize.Y))
-		chatBoxFrame.Position = UDim2.new(0, newX, 0, newY)
-	end
-
-	leftBtn.MouseButton1Click:Connect(function() nudgeChat(-24, 0) end)
-	rightBtn.MouseButton1Click:Connect(function() nudgeChat(24, 0) end)
-	upBtn.MouseButton1Click:Connect(function() nudgeChat(0, -24) end)
-	downBtn.MouseButton1Click:Connect(function() nudgeChat(0, 24) end)
-
 	local chatScroll = Instance.new("ScrollingFrame")
-	chatScroll.Size = UDim2.new(1, -12, 1, -62)
-	chatScroll.Position = UDim2.new(0, 6, 0, 26)
+	chatScroll.Size = UDim2.new(1, -14, 1, -66)
+	chatScroll.Position = UDim2.new(0, 7, 0, 28)
 	chatScroll.BackgroundColor3 = Color3.fromRGB(14, 17, 25)
 	chatScroll.BackgroundTransparency = 0.35
 	chatScroll.BorderSizePixel = 0
@@ -1148,26 +1140,26 @@ local function buildUI()
 	chatListLayout.Parent = chatScroll
 
 	local chatInput = Instance.new("TextBox")
-	chatInput.Size = UDim2.new(1, -68, 0, 26)
-	chatInput.Position = UDim2.new(0, 6, 1, -32)
+	chatInput.Size = UDim2.new(1, -74, 0, 28)
+	chatInput.Position = UDim2.new(0, 7, 1, -34)
 	chatInput.BackgroundColor3 = Color3.fromRGB(30, 36, 52)
 	chatInput.TextColor3 = Color3.fromRGB(255, 255, 255)
 	chatInput.PlaceholderText = "اكتب رسالة..."
 	chatInput.PlaceholderColor3 = Color3.fromRGB(150, 160, 180)
 	chatInput.Font = Enum.Font.Gotham
-	chatInput.TextSize = 11
+	chatInput.TextSize = 12
 	chatInput.ClearTextOnFocus = false
 	chatInput.Text = ""
 	chatInput.Parent = chatBoxFrame
 	Instance.new("UICorner", chatInput).CornerRadius = UDim.new(0, 7)
 
 	local chatSendBtn = Instance.new("TextButton")
-	chatSendBtn.Size = UDim2.new(0, 54, 0, 26)
-	chatSendBtn.Position = UDim2.new(1, -60, 1, -32)
+	chatSendBtn.Size = UDim2.new(0, 58, 0, 28)
+	chatSendBtn.Position = UDim2.new(1, -65, 1, -34)
 	chatSendBtn.BackgroundColor3 = Color3.fromRGB(45, 95, 175)
 	chatSendBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 	chatSendBtn.Font = Enum.Font.GothamBold
-	chatSendBtn.TextSize = 11
+	chatSendBtn.TextSize = 12
 	chatSendBtn.Text = "إرسال"
 	chatSendBtn.Parent = chatBoxFrame
 	Instance.new("UICorner", chatSendBtn).CornerRadius = UDim.new(0, 7)
@@ -1176,12 +1168,12 @@ local function buildUI()
 	uiRefs.appendChatLine = function(fullText)
 		lineOrder = lineOrder + 1
 		local msgLbl = Instance.new("TextLabel")
-		msgLbl.Size = UDim2.new(1, -8, 0, 18)
+		msgLbl.Size = UDim2.new(1, -8, 0, 20)
 		msgLbl.BackgroundTransparency = 1
 		msgLbl.Text = tostring(fullText)
 		msgLbl.TextColor3 = Color3.fromRGB(235, 240, 250)
 		msgLbl.Font = Enum.Font.Gotham
-		msgLbl.TextSize = 11
+		msgLbl.TextSize = 12
 		msgLbl.TextWrapped = true
 		msgLbl.TextXAlignment = Enum.TextXAlignment.Right
 		msgLbl.LayoutOrder = lineOrder
@@ -1237,44 +1229,12 @@ local function buildUI()
 			applyBombVisualHide(char)
 		else
 			restoreBombVisuals()
-			if STATE.TransparentGhostEnabled and char then
-				applyGhostTransparency(char)
-			end
-		end
-		uiRefs.updateButtons()
-	end)
-
-	ghostBtn.MouseButton1Click:Connect(function()
-		STATE.TransparentGhostEnabled = not STATE.TransparentGhostEnabled
-		local char = getCharacterData()
-		if STATE.TransparentGhostEnabled and char then
-			applyGhostTransparency(char)
-		else
-			restoreGhostTransparency()
-		end
-		uiRefs.updateButtons()
-	end)
-
-	ghostStepBtn.MouseButton1Click:Connect(function()
-		ghostStepIndex = (ghostStepIndex % #GHOST_STEPS) + 1
-		STATE.GhostTransparency = GHOST_STEPS[ghostStepIndex]
-		local char = getCharacterData()
-		if STATE.TransparentGhostEnabled and char then
-			restoreGhostTransparency()
-			applyGhostTransparency(char)
 		end
 		uiRefs.updateButtons()
 	end)
 
 	chatToggleBtn.MouseButton1Click:Connect(function()
 		STATE.ChatWindowEnabled = not STATE.ChatWindowEnabled
-		chatBoxFrame.Visible = STATE.ChatWindowEnabled
-		uiRefs.updateButtons()
-	end)
-
-	chatMoveBtn.MouseButton1Click:Connect(function()
-		STATE.ChatMoveMode = not STATE.ChatMoveMode
-		movePad.Visible = STATE.ChatMoveMode
 		uiRefs.updateButtons()
 	end)
 
@@ -1307,7 +1267,7 @@ local function buildUI()
 		local activeColor = Color3.fromRGB(24, 115, 70)
 		local offColor = Color3.fromRGB(36, 48, 86)
 
-		chaseSpinBtn.Text = "ملاحقة + Spin (3ث/سرعة 24) : " .. (STATE.AutoChaseAndSpinEnabled and "شغال" or "مطفي")
+		chaseSpinBtn.Text = "ملاحقة + Spin (3ث-1ث/سرعة 24) : " .. (STATE.AutoChaseAndSpinEnabled and "شغال" or "مطفي")
 		chaseSpinBtn.BackgroundColor3 = STATE.AutoChaseAndSpinEnabled and activeColor or offColor
 
 		rightQuickBtn.Text = "ملاحقة+Spin : " .. (STATE.AutoChaseAndSpinEnabled and "شغال" or "مطفي")
@@ -1316,22 +1276,16 @@ local function buildUI()
 		hideBombBtn.Text = "إخفاء القنبلة بصرياً : " .. (STATE.HideBombVisualEnabled and "شغال" or "مطفي")
 		hideBombBtn.BackgroundColor3 = STATE.HideBombVisualEnabled and activeColor or offColor
 
-		local pct = math.floor(STATE.GhostTransparency * 100)
-		ghostBtn.Text = "شفاف (" .. pct .. "%) : " .. (STATE.TransparentGhostEnabled and "شغال" or "مطفي")
-		ghostBtn.BackgroundColor3 = STATE.TransparentGhostEnabled and activeColor or offColor
-		ghostStepBtn.Text = "درجة " .. pct .. "%"
-
 		chatToggleBtn.Text = "شات روبلوكس : " .. (STATE.ChatWindowEnabled and "شغال" or "مطفي")
 		chatToggleBtn.BackgroundColor3 = STATE.ChatWindowEnabled and activeColor or offColor
 
-		chatMoveBtn.Text = STATE.ChatMoveMode and "إخفاء الأسهم" or "تحريك الشات"
-		chatMoveBtn.BackgroundColor3 = STATE.ChatMoveMode and activeColor or Color3.fromRGB(34, 48, 88)
-		movePad.Visible = STATE.ChatMoveMode
+		chatBoxFrame.Visible = STATE.ChatWindowEnabled
+		chatBoxFrame.Active = STATE.ChatWindowEnabled
+		chatBoxFrame.Draggable = STATE.ChatWindowEnabled
 
 		ipadBtn.Text = "شاشة الأيباد : " .. (STATE.IpadViewEnabled and "شغال" or "مطفي")
 		ipadBtn.BackgroundColor3 = STATE.IpadViewEnabled and activeColor or offColor
 
-		chatBoxFrame.Visible = STATE.ChatWindowEnabled
 		fovInput.Text = tostring(STATE.IpadFOV)
 		spinSpeedInput.Text = tostring(STATE.SpinSpeed)
 	end
@@ -1344,13 +1298,13 @@ buildUI()
 player.CharacterAdded:Connect(function(newChar)
 	baseForwardLook = nil
 	spinPhase = 0
+	spinWindowEnteredAt = nil
 	cachedNavDir = nil
 	cachedNavUntil = 0
 	cachedClimbPoint = nil
 	cachedClimbUntil = 0
 	climbDoubleJumpUsed = false
 	hiddenBombParts = {}
-	ghostSavedParts = {}
 	local hum = newChar:WaitForChild("Humanoid", 10)
 	if hum then
 		hum.AutoRotate = true
@@ -1377,12 +1331,6 @@ RunService.RenderStepped:Connect(function(dt)
 		applyBombVisualHide(char)
 	else
 		restoreBombVisuals()
-	end
-
-	if STATE.TransparentGhostEnabled then
-		applyGhostTransparency(char)
-	else
-		restoreGhostTransparency()
 	end
 
 	if STATE.IpadViewEnabled and camera and camera.FieldOfView ~= STATE.IpadFOV then
